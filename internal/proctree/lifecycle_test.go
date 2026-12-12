@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,6 +54,9 @@ func startLifecycle(t *testing.T, mode string, n int, extra ...string) *lifecycl
 	bin := buildLifecycle(t)
 	args := append([]string{mode, strconv.Itoa(n)}, extra...)
 	cmd := exec.Command(bin, args...)
+	// Its own process group: some modes end with kill(0, SIGKILL), which
+	// must reach their descendants and never this test binary.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	stdout, err := cmd.StdoutPipe()
@@ -85,7 +89,8 @@ func startLifecycle(t *testing.T, mode string, n int, extra ...string) *lifecycl
 	}()
 	t.Cleanup(func() {
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
+		// The group, so children a mode leaves sleeping go with it.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 	})
 	return p
@@ -247,9 +252,11 @@ func TestLifecycleVforkExec(t *testing.T) {
 	kt, _ := trackRoot(t, root)
 	p.step()
 	child := p.role("child")
-	v, ok := followed(t, kt, child)
+	_, ok := followed(t, kt, child)
 	require.True(t, ok, "a vfork child is a new thread group")
-	require.EqualValues(t, 1, v.ExecRev)
+	// The parent resumes when exec releases the old mm, before the
+	// sched_process_exec tracepoint fires, so the bump can trail role("child").
+	require.Eventually(t, func() bool { v, _ := followed(t, kt, child); return v.ExecRev == 1 }, 5*time.Second, 10*time.Millisecond)
 	p.role("childgone")
 	_, ok = followed(t, kt, child)
 	require.False(t, ok)

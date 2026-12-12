@@ -276,6 +276,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: lifecycle <mode> [n] [pre]\n");
         return 2;
     }
+    // Lead a process group so kill(0, ...) reaches only this tree, whoever
+    // started it.
+    setpgid(0, 0);
     const char *mode = argv[1];
     int n = argc > 2 ? atoi(argv[2]) : 0;
     int pre = argc > 3 && strcmp(argv[3], "pre") == 0;

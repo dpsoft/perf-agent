@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/stretchr/testify/require"
@@ -67,7 +68,12 @@ func TestForkInsertsChildBeforeItRuns(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found, "the child is a member from fork")
 	require.Equal(t, self, v.CreatorTgid)
-	require.EqualValues(t, 1, v.ExecRev, "fork inserted 0, the exec bumped it")
+	// Start returns once exec closes the CLOEXEC status pipe, which happens
+	// before the sched_process_exec tracepoint, so the bump can trail it.
+	require.Eventually(t, func() bool {
+		v, _, err = kt.lookup(child)
+		return err == nil && v.ExecRev == 1
+	}, 5*time.Second, 10*time.Millisecond, "fork inserted 0, the exec bumped it")
 
 	// Multiply before dividing: start_ns is about 1e15 here, so the product
 	// stays far below 2^64, and no precision is lost to an early division.

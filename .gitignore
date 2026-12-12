@@ -131,3 +131,6 @@ test/debuginfod/sample/hello.debug
 # Local Go workspace (see BUILDING.md); never committed.
 go.work
 go.work.sum
+
+# Local build artifacts (blazesym link dir, TLA+ jar and TLC state)
+/.build/

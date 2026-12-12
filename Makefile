@@ -301,6 +301,28 @@ test-integration: build test-workloads
 .PHONY: test
 test: test-unit test-integration
 
+# TLA+ models of concurrent protocols, checked with TLC. The jar is pinned by
+# version and sha256; java 11+ is the only other requirement.
+TLA_VERSION := 1.7.4
+TLA_SHA256 := 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+TLA_JAR := .build/tla/tla2tools-$(TLA_VERSION).jar
+TLA_MODELS := $(wildcard formal/tla/*.cfg)
+
+$(TLA_JAR):
+	mkdir -p $(dir $@)
+	curl -sSLf -o $@.tmp https://github.com/tlaplus/tlaplus/releases/download/v$(TLA_VERSION)/tla2tools.jar
+	echo "$(TLA_SHA256)  $@.tmp" | sha256sum -c -
+	mv $@.tmp $@
+
+.PHONY: tla
+tla: $(TLA_JAR)
+	@for cfg in $(TLA_MODELS); do \
+		spec=$${cfg%.cfg}.tla; \
+		echo "== TLC $$spec ($$cfg)"; \
+		java -XX:+UseParallelGC -cp $(abspath $(TLA_JAR)) tlc2.TLC -workers auto \
+			-metadir $(abspath .build/tla/states) -config $$cfg $$spec || exit 1; \
+	done
+
 .PHONY: clean
 clean:
 	rm -f perf-agent

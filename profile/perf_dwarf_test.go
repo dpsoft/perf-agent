@@ -4,6 +4,8 @@ import (
 	"os"
 	"testing"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/rlimit"
 	"kernel.org/pub/linux/libs/security/libcap/cap"
 )
 
@@ -59,5 +61,64 @@ func requireBPFCaps(t *testing.T) {
 		if !have {
 			t.Skipf("%v not in permitted set", c)
 		}
+	}
+}
+
+// raiseForLoad promotes the permitted capabilities and lifts the memlock
+// limit, as LoadPerfDwarf does before it loads.
+func raiseForLoad(t *testing.T) {
+	t.Helper()
+	caps := cap.GetProc()
+	if err := caps.SetFlag(cap.Effective, true, cap.SYS_ADMIN, cap.BPF, cap.PERFMON); err != nil {
+		t.Fatalf("set capabilities: %v", err)
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock: %v", err)
+	}
+}
+
+// TestPerfDwarfLoadsInFollowMode loads both DWARF objects with follow_mode
+// set, through the interpreter gate, and requires the interpreter arm to
+// survive: follow mode must not cost the verifier the handoff.
+func TestPerfDwarfLoadsInFollowMode(t *testing.T) {
+	requireBPFCaps(t)
+	raiseForLoad(t)
+
+	var perf perf_dwarfObjects
+	err := loadWithInterpGate("perf_dwarf", func() (*ebpf.CollectionSpec, error) {
+		spec, err := loadPerf_dwarf()
+		if err != nil {
+			return nil, err
+		}
+		return spec, spec.Variables["follow_mode"].Set(true)
+	}, func(spec *ebpf.CollectionSpec) error { return spec.LoadAndAssign(&perf, nil) })
+	if err != nil {
+		t.Fatalf("load perf_dwarf in follow mode: %v", err)
+	}
+	t.Cleanup(func() { _ = perf.Close() })
+	if perf.Followed == nil {
+		t.Fatal("perf_dwarf has no followed map")
+	}
+	if _, enabled, reason := InterpState(); !enabled {
+		t.Fatalf("perf_dwarf lost the interpreter arm in follow mode: %s", reason)
+	}
+
+	var off offcpu_dwarfObjects
+	err = loadWithInterpGate("offcpu_dwarf", func() (*ebpf.CollectionSpec, error) {
+		spec, err := loadOffcpu_dwarf()
+		if err != nil {
+			return nil, err
+		}
+		return spec, spec.Variables["follow_mode"].Set(true)
+	}, func(spec *ebpf.CollectionSpec) error { return spec.LoadAndAssign(&off, nil) })
+	if err != nil {
+		t.Fatalf("load offcpu_dwarf in follow mode: %v", err)
+	}
+	t.Cleanup(func() { _ = off.Close() })
+	if off.Followed == nil {
+		t.Fatal("offcpu_dwarf has no followed map")
+	}
+	if _, enabled, reason := InterpState(); !enabled {
+		t.Fatalf("offcpu_dwarf lost the interpreter arm in follow mode: %s", reason)
 	}
 }

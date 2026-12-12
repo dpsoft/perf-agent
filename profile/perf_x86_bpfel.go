@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type perfFollowedVal struct {
+	_           structs.HostLayout
+	StartNs     uint64
+	CreatorTgid uint32
+	ExecRev     uint32
+}
+
 type perfPidConfig struct {
 	_             structs.HostLayout
 	Type          uint8
@@ -33,9 +40,11 @@ type perfSampleKey struct {
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	perfMapCounts              = "counts"
+	perfMapFollowed            = "followed"
 	perfMapPids                = "pids"
 	perfMapStackmap            = "stackmap"
 	perfProgProfile            = "profile"
+	perfVarFollowMode          = "follow_mode"
 	perfVarKernelStacksEnabled = "kernel_stacks_enabled"
 	perfVarSystemWide          = "system_wide"
 )
@@ -90,6 +99,7 @@ type perfProgramSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type perfMapSpecs struct {
 	Counts   *ebpf.MapSpec `ebpf:"counts"`
+	Followed *ebpf.MapSpec `ebpf:"followed"`
 	Pids     *ebpf.MapSpec `ebpf:"pids"`
 	Stackmap *ebpf.MapSpec `ebpf:"stackmap"`
 }
@@ -98,6 +108,7 @@ type perfMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type perfVariableSpecs struct {
+	FollowMode          *ebpf.VariableSpec `ebpf:"follow_mode"`
 	KernelStacksEnabled *ebpf.VariableSpec `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.VariableSpec `ebpf:"system_wide"`
 }
@@ -123,6 +134,7 @@ func (o *perfObjects) Close() error {
 // It can be passed to loadPerfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type perfMaps struct {
 	Counts   *ebpf.Map `ebpf:"counts"`
+	Followed *ebpf.Map `ebpf:"followed"`
 	Pids     *ebpf.Map `ebpf:"pids"`
 	Stackmap *ebpf.Map `ebpf:"stackmap"`
 }
@@ -130,6 +142,7 @@ type perfMaps struct {
 func (m *perfMaps) Close() error {
 	return _PerfClose(
 		m.Counts,
+		m.Followed,
 		m.Pids,
 		m.Stackmap,
 	)
@@ -139,6 +152,7 @@ func (m *perfMaps) Close() error {
 //
 // It can be passed to loadPerfObjects or ebpf.CollectionSpec.LoadAndAssign.
 type perfVariables struct {
+	FollowMode          *ebpf.Variable `ebpf:"follow_mode"`
 	KernelStacksEnabled *ebpf.Variable `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.Variable `ebpf:"system_wide"`
 }

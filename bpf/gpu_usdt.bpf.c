@@ -30,6 +30,7 @@
 // entry kernel stackmap for nothing would cost ~16 MB per attach.
 #define UNWIND_NO_SAMPLE_RINGBUF 1
 #include "unwind_common.h"
+#include "followed.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -207,6 +208,19 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } stacks_missing SEC(".maps");
+
+// Follow mode (--follow-children): the link has PID 0 and fires in every
+// process that maps the shim, so admission happens here, before any parking
+// or walking. A batch from a process outside the followed set is refused
+// and counted, which shows whether unrelated processes share the shim inode.
+const volatile bool follow_mode = false;
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} gpu_not_followed SEC(".maps");
 
 // ----- The walker's output map.
 //
@@ -674,6 +688,16 @@ static __always_inline void gpu_emit_plain(__u32 kind, __u32 count, __u64 seq,
 SEC("uprobe.multi")
 int gpu_usdt_batch(struct pt_regs *ctx)
 {
+    if (follow_mode) {
+        __u32 ftgid = bpf_get_current_pid_tgid() >> 32;
+        if (!followed_has(ftgid)) {
+            __u32 nf = 0;
+            __u64 *c = bpf_map_lookup_elem(&gpu_not_followed, &nf);
+            if (c)
+                (*c)++;
+            return 0;
+        }
+    }
     // The ABI pins its arguments: ptr, count, seq.
     __u64 ptr   = (__u64)PT_REGS_PARM1(ctx);
     __u64 count = (__u64)PT_REGS_PARM2(ctx);

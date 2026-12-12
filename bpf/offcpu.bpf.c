@@ -3,6 +3,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
+#include "followed.h"
 
 #define PERF_MAX_STACK_DEPTH    127
 #define OFFCPU_MAPS_SIZE        16384
@@ -55,6 +56,11 @@ struct {
 // System-wide mode: when true, profile all processes; when false, use PID filter
 const volatile bool system_wide = false;
 
+// Follow mode (--follow-children): admit a task iff its TGID is in the
+// shared `followed` map, which userspace replaces with the tracker's map.
+// When false the existing PID check is unchanged.
+const volatile bool follow_mode = false;
+
 // Set by userspace at load time (cfg.KernelStacks). When false, kernel
 // stack capture is fully bypassed — zero per-sample cost. When true, the
 // per-sample kernel-stack id is captured for every tracked switch-OUT.
@@ -88,7 +94,8 @@ static int handle_sched_switch(void *ctx, bool preempt,
     // Handle prev task going off-CPU
     if (prev_pid != 0) {
         // In system-wide mode, track all processes; otherwise check PID filter
-        bool should_track = system_wide || bpf_map_lookup_elem(&pid_filter, &prev_tgid);
+        bool should_track = follow_mode ? followed_has(prev_tgid)
+                                         : (system_wide || bpf_map_lookup_elem(&pid_filter, &prev_tgid));
         if (should_track) {
             // Skip kernel threads
             u32 flags = BPF_CORE_READ(prev, flags);
@@ -119,7 +126,8 @@ static int handle_sched_switch(void *ctx, bool preempt,
     // Handle next task returning to CPU
     if (next_pid != 0) {
         // In system-wide mode, track all processes; otherwise check PID filter
-        bool should_track = system_wide || bpf_map_lookup_elem(&pid_filter, &next_tgid);
+        bool should_track = follow_mode ? followed_has(next_tgid)
+                                         : (system_wide || bpf_map_lookup_elem(&pid_filter, &next_tgid));
         if (should_track) {
             struct start_key sk = {
                 .pid = next_pid,

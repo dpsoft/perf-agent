@@ -25,6 +25,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "unwind_common.h"
+#include "followed.h"
 
 // Register access uses the PT_REGS_* macros from bpf_tracing.h, which expand
 // to the right fields per arch: ip/bp/sp on x86_64, pc/regs[29]/sp on arm64.
@@ -33,6 +34,11 @@
 
 // System-wide mode toggle set by userspace at load time.
 const volatile bool system_wide = false;
+
+// Follow mode (--follow-children): admit a sample iff its TGID is in the
+// shared `followed` map, which userspace replaces with the tracker's map.
+// When false the existing PID check below is unchanged.
+const volatile bool follow_mode = false;
 
 // Set by userspace at load time (cfg.KernelStacks). When false, kernel
 // stack capture is fully bypassed — zero per-sample cost. When true, the
@@ -111,7 +117,9 @@ int perf_dwarf(struct bpf_perf_event_data *ctx) {
     if (BPF_CORE_READ(task, flags) & PF_KTHREAD) return 0;
 
     // Per-PID filter. In system-wide mode every non-kernel task passes.
-    if (!system_wide) {
+    if (follow_mode) {
+        if (!followed_has(tgid)) return 0;
+    } else if (!system_wide) {
         if (!bpf_map_lookup_elem(&pids, &tgid)) return 0;
     }
 

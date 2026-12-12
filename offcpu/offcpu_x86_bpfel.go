@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type offcpuFollowedVal struct {
+	_           structs.HostLayout
+	StartNs     uint64
+	CreatorTgid uint32
+	ExecRev     uint32
+}
+
 type offcpuOffcpuKey struct {
 	_         structs.HostLayout
 	Pid       uint32
@@ -38,11 +45,13 @@ type offcpuStartVal struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	offcpuMapFollowed            = "followed"
 	offcpuMapOffcpuCounts        = "offcpu_counts"
 	offcpuMapPidFilter           = "pid_filter"
 	offcpuMapStackmap            = "stackmap"
 	offcpuMapStart               = "start"
 	offcpuProgOffcpuSchedSwitch  = "offcpu_sched_switch"
+	offcpuVarFollowMode          = "follow_mode"
 	offcpuVarKernelStacksEnabled = "kernel_stacks_enabled"
 	offcpuVarSystemWide          = "system_wide"
 )
@@ -96,6 +105,7 @@ type offcpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offcpuMapSpecs struct {
+	Followed     *ebpf.MapSpec `ebpf:"followed"`
 	OffcpuCounts *ebpf.MapSpec `ebpf:"offcpu_counts"`
 	PidFilter    *ebpf.MapSpec `ebpf:"pid_filter"`
 	Stackmap     *ebpf.MapSpec `ebpf:"stackmap"`
@@ -106,6 +116,7 @@ type offcpuMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type offcpuVariableSpecs struct {
+	FollowMode          *ebpf.VariableSpec `ebpf:"follow_mode"`
 	KernelStacksEnabled *ebpf.VariableSpec `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.VariableSpec `ebpf:"system_wide"`
 }
@@ -130,6 +141,7 @@ func (o *offcpuObjects) Close() error {
 //
 // It can be passed to loadOffcpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offcpuMaps struct {
+	Followed     *ebpf.Map `ebpf:"followed"`
 	OffcpuCounts *ebpf.Map `ebpf:"offcpu_counts"`
 	PidFilter    *ebpf.Map `ebpf:"pid_filter"`
 	Stackmap     *ebpf.Map `ebpf:"stackmap"`
@@ -138,6 +150,7 @@ type offcpuMaps struct {
 
 func (m *offcpuMaps) Close() error {
 	return _OffcpuClose(
+		m.Followed,
 		m.OffcpuCounts,
 		m.PidFilter,
 		m.Stackmap,
@@ -149,6 +162,7 @@ func (m *offcpuMaps) Close() error {
 //
 // It can be passed to loadOffcpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type offcpuVariables struct {
+	FollowMode          *ebpf.Variable `ebpf:"follow_mode"`
 	KernelStacksEnabled *ebpf.Variable `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.Variable `ebpf:"system_wide"`
 }

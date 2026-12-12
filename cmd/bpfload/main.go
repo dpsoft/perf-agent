@@ -9,6 +9,11 @@
 //
 //	bpfload profile/perf_dwarf_x86_bpfel.o
 //	bpfload -v profile/perf_dwarf_x86_bpfel.o   # full verifier log on failure
+//	bpfload -v -set follow_mode=true profile/perf_dwarf_x86_bpfel.o
+//
+// -set name=bool (repeatable) sets a const volatile bool before load, so one
+// object can be verified in each mode it ships with. A name the object does
+// not declare is an error: a typo must never verify the default silently.
 package main
 
 import (
@@ -16,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -24,11 +30,50 @@ import (
 	"github.com/dpsoft/perf-agent/internal/kernelver"
 )
 
+// setFlags collects repeated -set name=bool values.
+type setFlags []string
+
+func (s *setFlags) String() string     { return strings.Join(*s, ",") }
+func (s *setFlags) Set(v string) error { *s = append(*s, v); return nil }
+
+// parseSet splits "name=bool".
+func parseSet(arg string) (string, bool, error) {
+	name, raw, ok := strings.Cut(arg, "=")
+	if !ok || name == "" {
+		return "", false, fmt.Errorf("-set %q: want name=true|false", arg)
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return "", false, fmt.Errorf("-set %q: %w", arg, err)
+	}
+	return name, v, nil
+}
+
+// applySets sets each named variable, failing on any the spec lacks.
+func applySets(spec *ebpf.CollectionSpec, sets []string) error {
+	for _, arg := range sets {
+		name, v, err := parseSet(arg)
+		if err != nil {
+			return err
+		}
+		vs, ok := spec.Variables[name]
+		if !ok {
+			return fmt.Errorf("-set %s: the object declares no such variable", name)
+		}
+		if err := vs.Set(v); err != nil {
+			return fmt.Errorf("-set %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func main() {
 	verbose := flag.Bool("v", false, "print the full verifier log for failures")
+	var sets setFlags
+	flag.Var(&sets, "set", "name=bool: set a const volatile bool before load (repeatable)")
 	flag.Parse()
 	if flag.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: bpfload [-v] <object.o> [...]")
+		fmt.Fprintln(os.Stderr, "usage: bpfload [-v] [-set name=bool ...] <object.o> [...]")
 		os.Exit(2)
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
@@ -51,6 +96,11 @@ func main() {
 		// skips the probe, so a rejection here always means the verifier.
 		// Shared with the agent's own loaders; see internal/kernelver.
 		kernelver.Apply(spec)
+		if err := applySets(spec, sets); err != nil {
+			fmt.Printf("%s: SET ERROR: %v\n", path, err)
+			bad++
+			continue
+		}
 
 		fmt.Printf("=== %s ===\n", path)
 		for name, ps := range spec.Programs {

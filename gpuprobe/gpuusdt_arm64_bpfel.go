@@ -32,6 +32,13 @@ type gpuusdtCfiMissRatelimitKey struct {
 	TableId uint64
 }
 
+type gpuusdtFollowedVal struct {
+	_           structs.HostLayout
+	StartNs     uint64
+	CreatorTgid uint32
+	ExecRev     uint32
+}
+
 type gpuusdtGpuPending struct {
 	_     structs.HostLayout
 	Ptr   uint64
@@ -123,6 +130,8 @@ const (
 	gpuusdtMapCfiRules            = "cfi_rules"
 	gpuusdtMapDropped             = "dropped"
 	gpuusdtMapEvents              = "events"
+	gpuusdtMapFollowed            = "followed"
+	gpuusdtMapGpuNotFollowed      = "gpu_not_followed"
 	gpuusdtMapGpuPendingBatch     = "gpu_pending_batch"
 	gpuusdtMapGpuStackScratch     = "gpu_stack_scratch"
 	gpuusdtMapGpuStacks           = "gpu_stacks"
@@ -142,6 +151,7 @@ const (
 	gpuusdtProgInterpResumeWalk   = "interp_resume_walk"
 	gpuusdtVarBtfAnchorCfiEntry   = "_btf_anchor_cfi_entry"
 	gpuusdtVarBtfAnchorPidMapping = "_btf_anchor_pid_mapping"
+	gpuusdtVarFollowMode          = "follow_mode"
 	gpuusdtVarInterpEnabled       = "interp_enabled"
 )
 
@@ -202,6 +212,8 @@ type gpuusdtMapSpecs struct {
 	CfiRules          *ebpf.MapSpec `ebpf:"cfi_rules"`
 	Dropped           *ebpf.MapSpec `ebpf:"dropped"`
 	Events            *ebpf.MapSpec `ebpf:"events"`
+	Followed          *ebpf.MapSpec `ebpf:"followed"`
+	GpuNotFollowed    *ebpf.MapSpec `ebpf:"gpu_not_followed"`
 	GpuPendingBatch   *ebpf.MapSpec `ebpf:"gpu_pending_batch"`
 	GpuStackScratch   *ebpf.MapSpec `ebpf:"gpu_stack_scratch"`
 	GpuStacks         *ebpf.MapSpec `ebpf:"gpu_stacks"`
@@ -224,6 +236,7 @@ type gpuusdtMapSpecs struct {
 type gpuusdtVariableSpecs struct {
 	BtfAnchorCfiEntry   *ebpf.VariableSpec `ebpf:"_btf_anchor_cfi_entry"`
 	BtfAnchorPidMapping *ebpf.VariableSpec `ebpf:"_btf_anchor_pid_mapping"`
+	FollowMode          *ebpf.VariableSpec `ebpf:"follow_mode"`
 	InterpEnabled       *ebpf.VariableSpec `ebpf:"interp_enabled"`
 }
 
@@ -253,6 +266,8 @@ type gpuusdtMaps struct {
 	CfiRules          *ebpf.Map `ebpf:"cfi_rules"`
 	Dropped           *ebpf.Map `ebpf:"dropped"`
 	Events            *ebpf.Map `ebpf:"events"`
+	Followed          *ebpf.Map `ebpf:"followed"`
+	GpuNotFollowed    *ebpf.Map `ebpf:"gpu_not_followed"`
 	GpuPendingBatch   *ebpf.Map `ebpf:"gpu_pending_batch"`
 	GpuStackScratch   *ebpf.Map `ebpf:"gpu_stack_scratch"`
 	GpuStacks         *ebpf.Map `ebpf:"gpu_stacks"`
@@ -277,6 +292,8 @@ func (m *gpuusdtMaps) Close() error {
 		m.CfiRules,
 		m.Dropped,
 		m.Events,
+		m.Followed,
+		m.GpuNotFollowed,
 		m.GpuPendingBatch,
 		m.GpuStackScratch,
 		m.GpuStacks,
@@ -300,6 +317,7 @@ func (m *gpuusdtMaps) Close() error {
 type gpuusdtVariables struct {
 	BtfAnchorCfiEntry   *ebpf.Variable `ebpf:"_btf_anchor_cfi_entry"`
 	BtfAnchorPidMapping *ebpf.Variable `ebpf:"_btf_anchor_pid_mapping"`
+	FollowMode          *ebpf.Variable `ebpf:"follow_mode"`
 	InterpEnabled       *ebpf.Variable `ebpf:"interp_enabled"`
 }
 

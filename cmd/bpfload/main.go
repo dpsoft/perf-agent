@@ -106,12 +106,7 @@ func main() {
 		for name, ps := range spec.Programs {
 			// Load each program on its own so one rejection does not mask
 			// the rest: the question is which programs the verifier takes.
-			sub := &ebpf.CollectionSpec{
-				Maps:      spec.Maps,
-				Programs:  map[string]*ebpf.ProgramSpec{name: ps},
-				Types:     spec.Types,
-				ByteOrder: spec.ByteOrder,
-			}
+			sub := programSpec(spec, name, ps)
 			opts := ebpf.CollectionOptions{}
 			if *verbose {
 				opts.Programs = ebpf.ProgramOptions{
@@ -155,5 +150,18 @@ func main() {
 	}
 	if bad > 0 {
 		os.Exit(1)
+	}
+}
+
+// programSpec is spec reduced to one program, for loading it on its own. It
+// keeps Variables: the loader assembles .rodata and .data from them, so
+// without them every -set value is replaced by the ELF default.
+func programSpec(spec *ebpf.CollectionSpec, name string, ps *ebpf.ProgramSpec) *ebpf.CollectionSpec {
+	return &ebpf.CollectionSpec{
+		Maps:      spec.Maps,
+		Variables: spec.Variables,
+		Programs:  map[string]*ebpf.ProgramSpec{name: ps},
+		Types:     spec.Types,
+		ByteOrder: spec.ByteOrder,
 	}
 }

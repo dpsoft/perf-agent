@@ -39,6 +39,7 @@ type passRunner interface {
 // against the generation that pass seeded.
 func bootstrap(k passRunner, root uint32) (BootstrapResult, error) {
 	var res BootstrapResult
+	var lastErr error
 	rootChecked := false
 	for res.Passes < maxBootstrapPasses {
 		before, err := k.stats()
@@ -48,6 +49,7 @@ func bootstrap(k passRunner, root uint32) (BootstrapResult, error) {
 		res.Passes++
 		if err := k.runPass(); err != nil {
 			res.ScanErrors++
+			lastErr = err
 			continue
 		}
 		if !rootChecked {
@@ -71,7 +73,9 @@ func bootstrap(k passRunner, root uint32) (BootstrapResult, error) {
 		}
 	}
 	if !rootChecked {
-		return res, fmt.Errorf("resolve target pid: %d: no bootstrap pass succeeded: %w", root, ErrRootNotFound)
+		// Only failed passes: the process may well be alive, so the
+		// iterator's error is the diagnosis, not ErrRootNotFound.
+		return res, fmt.Errorf("bootstrap pid %d: all %d passes failed: %w", root, res.Passes, lastErr)
 	}
 	v, ok, err := k.lookup(root)
 	if err != nil {

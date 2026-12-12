@@ -190,6 +190,42 @@ static int overflow(int n, int pre)
     return 0;
 }
 
+// --- group-exit: n children, each with 8 threads released together into
+// exit_group, so several threads of one group read signal->live == 0 in the
+// exit tracepoint at once.
+static pthread_barrier_t gx_barrier;
+static void *gx_thread(void *arg)
+{
+    (void)arg;
+    pthread_barrier_wait(&gx_barrier);
+    syscall(SYS_exit_group, 0);
+    return NULL;
+}
+
+static int group_exit(int n)
+{
+    role("root", getpid());
+    step();
+    for (int i = 0; i < n; i++) {
+        pid_t c = fork();
+        if (c == 0) {
+            enum { T = 8 };
+            pthread_t th[T];
+            pthread_barrier_init(&gx_barrier, NULL, T + 1);
+            for (int j = 0; j < T; j++)
+                pthread_create(&th[j], NULL, gx_thread, NULL);
+            pthread_barrier_wait(&gx_barrier);
+            syscall(SYS_exit_group, 0);
+        }
+        role("child", c);
+    }
+    for (int i = 0; i < n; i++)
+        wait(NULL);
+    role("allgone", getpid());
+    step();
+    return 0;
+}
+
 // --- exec-chain: the child execs twice (sh, then sleep).
 static int exec_chain(void)
 {
@@ -291,6 +327,7 @@ int main(int argc, char **argv)
     if (!strcmp(mode, "churn")) return churn(n);
     if (!strcmp(mode, "overflow")) return overflow(n, pre);
     if (!strcmp(mode, "exec-chain")) return exec_chain();
+    if (!strcmp(mode, "group-exit")) return group_exit(n);
     if (!strcmp(mode, "scan-race")) return scan_race();
     if (!strcmp(mode, "reexec-dlopen")) return reexec_dlopen(argv[0], n);
     fprintf(stderr, "unknown mode %s\n", mode);

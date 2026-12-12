@@ -229,6 +229,28 @@ func TestLifecycleLeaderExitKeepsGroup(t *testing.T) {
 	require.Equal(t, before+1, mustStats(t, kt).ExitDeleted)
 }
 
+// Every thread exiting after the group's last decrement can see live == 0,
+// so the exit program may run its delete path more than once per group.
+// Only the successful delete reports: exactly one ExitDeleted per process.
+func TestLifecycleGroupExitCountsOnce(t *testing.T) {
+	requireTrackerCaps(t)
+	const n = 64
+	p := startLifecycle(t, "group-exit", n)
+	root := p.role("root")
+	kt, _ := trackRoot(t, root)
+	before := mustStats(t, kt).ExitDeleted
+	p.step()
+	p.role("allgone")
+	children := p.all("child")
+	require.Len(t, children, n)
+	for _, c := range children {
+		_, ok := followed(t, kt, c)
+		require.False(t, ok, "child %d is not a member after its group exits", c)
+	}
+	require.Equal(t, before+n, mustStats(t, kt).ExitDeleted)
+	p.step()
+}
+
 func TestLifecycleNonLeaderExec(t *testing.T) {
 	requireTrackerCaps(t)
 	p := startLifecycle(t, "thread-exec", 0)

@@ -166,7 +166,8 @@ static __always_inline long insert_followed(struct task_struct *task, __u32 tgid
         stat(STAT_EEXIST_KEPT_NEWER);
         return INS_NONE;
     case EEXIST_REPLACE:
-        bpf_map_update_elem(&followed, &tgid, v, BPF_ANY);
+        if (bpf_map_update_elem(&followed, &tgid, v, BPF_ANY))
+            return INS_NONE;
         stat(STAT_INVARIANT_REPLACED);
         emit(EV_REPLACED, task, v->start_ns, v->creator_tgid, v->exec_rev);
         return INS_REPLACED;
@@ -248,7 +249,10 @@ int BPF_PROG(handle_exit, struct task_struct *p)
         return 0;
     __u32 creator = cur->creator_tgid;
     __u32 rev = cur->exec_rev;
-    bpf_map_delete_elem(&followed, &tgid);
+    // Every thread exiting after the last decrement reads live == 0, so
+    // several can get here; only the one whose delete succeeds reports.
+    if (bpf_map_delete_elem(&followed, &tgid))
+        return 0;
     stat(STAT_EXIT_DELETED);
     emit(EV_EXIT, p, start_ns, creator, rev);
     return 0;
@@ -303,8 +307,8 @@ int bootstrap_task(struct bpf_iter__task *ctx)
     if (BPF_CORE_READ(task, signal, live.counter) == 0) {
         struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
         if (cur && cur->start_ns == g.start_ns) {
-            bpf_map_delete_elem(&followed, &tgid);
-            stat(STAT_BOOT_RECHECK_DELETED);
+            if (bpf_map_delete_elem(&followed, &tgid) == 0)
+                stat(STAT_BOOT_RECHECK_DELETED);
         }
         return 0;
     }

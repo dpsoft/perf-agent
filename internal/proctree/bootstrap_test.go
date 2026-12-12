@@ -17,6 +17,7 @@ import (
 type fakePass struct {
 	inserts uint64
 	err     error
+	seeds   bool // the pass seeds the root even though it fails
 }
 
 type fakeRunner struct {
@@ -37,6 +38,9 @@ func (f *fakeRunner) runPass() error {
 	}
 	f.ran++
 	if p.err != nil {
+		if p.seeds && f.root != nil {
+			f.seeded = true
+		}
 		return p.err
 	}
 	f.inserted += p.inserts
@@ -179,4 +183,30 @@ func TestBootstrapFindsExistingDescendants(t *testing.T) {
 	v, _, err := kt.lookup(uint32(bPID))
 	require.NoError(t, err)
 	require.Equal(t, uint32(a.Process.Pid), v.CreatorTgid)
+}
+
+// Every pass failing is an operational failure, not an absent process: the
+// iterator error is what the caller sees.
+func TestBootstrapReportsTheIteratorErrorWhenEveryPassFails(t *testing.T) {
+	boom := errors.New("read task iterator: boom")
+	f := seededRunner(fakePass{err: boom})
+	res, err := bootstrap(f, 42)
+	require.ErrorIs(t, err, boom)
+	require.NotErrorIs(t, err, ErrRootNotFound)
+	require.Equal(t, maxBootstrapPasses, res.Passes)
+}
+
+// A pass that fails after seeding the root anchors that generation. If the
+// original root then exits before the retry, the bootstrap fails rather than
+// adopting whatever holds the number later.
+func TestBootstrapFailsWhenARootSeededByAFailedPassExits(t *testing.T) {
+	f := seededRunner(fakePass{err: errors.New("boom"), seeds: true}, fakePass{inserts: 0})
+	f.final = nil
+	_, err := bootstrap(f, 42)
+	require.ErrorIs(t, err, ErrRootNotFound)
+
+	f = seededRunner(fakePass{err: errors.New("boom"), seeds: true}, fakePass{inserts: 0})
+	f.final = &proctreeFollowedVal{StartNs: 200}
+	_, err = bootstrap(f, 42)
+	require.ErrorIs(t, err, ErrRootNotFound, "a later occupant of the root's number is not adopted")
 }

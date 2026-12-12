@@ -25,6 +25,7 @@
 #include <bpf/bpf_core_read.h>
 
 #include "followed.h"
+#include "eexist.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -51,6 +52,8 @@ enum {
     STAT_BOOT_INSERTED,
     STAT_BOOT_RECHECK_DELETED,
     STAT_RING_LOST,
+    STAT_EEXIST_VANISHED,
+    STAT_EEXIST_KEPT_NEWER,
     STAT_MAX,
 };
 
@@ -134,22 +137,46 @@ static __always_inline void overflow(struct task_struct *task, __u32 creator)
     emit(EV_OVERFLOW, task, BPF_CORE_READ(task, start_boottime), creator, 0);
 }
 
-// eexist_rule is the one rule for an insert that found the TGID present. The
-// same generation is benign (bootstrap raced fork, or a repeated pass). A
-// different generation means the stored entry outlived its group, which the
-// exit program makes impossible; the newer lifetime replaces it, and the
-// replacement is counted and reported rather than hidden.
-static __always_inline void eexist_rule(struct task_struct *task, __u32 tgid,
-                                        struct followed_val *v)
+// What insert_followed did. ADDED and REPLACED wrote the entry, so a caller
+// that cannot rule out a concurrent exit owns the live recheck.
+enum {
+    INS_ADDED = 0,
+    INS_NONE = 1,
+    INS_REPLACED = 2,
+};
+
+// insert_followed is the one path that writes a membership entry. A TGID
+// already present goes through eexist_decide: a vanished entry is retried
+// with BPF_NOEXIST rather than blindly re-inserted, and an older lifetime
+// never replaces a newer one. Returns INS_* or a negative errno.
+static __always_inline long insert_followed(struct task_struct *task, __u32 tgid,
+                                            struct followed_val *v)
 {
+    long err = bpf_map_update_elem(&followed, &tgid, v, BPF_NOEXIST);
+    if (err != -PT_EEXIST)
+        return err; // INS_ADDED (0), or the overflow errno
+
     struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
-    if (cur && cur->start_ns == v->start_ns) {
+    __u64 stored = cur ? cur->start_ns : 0;
+    switch (eexist_decide(cur != NULL, stored, v->start_ns)) {
+    case EEXIST_SAME:
         stat(STAT_EEXIST_SAME);
-        return;
+        return INS_NONE;
+    case EEXIST_KEEP_NEWER:
+        stat(STAT_EEXIST_KEPT_NEWER);
+        return INS_NONE;
+    case EEXIST_REPLACE:
+        bpf_map_update_elem(&followed, &tgid, v, BPF_ANY);
+        stat(STAT_INVARIANT_REPLACED);
+        emit(EV_REPLACED, task, v->start_ns, v->creator_tgid, v->exec_rev);
+        return INS_REPLACED;
+    default: // EEXIST_VANISHED
+        stat(STAT_EEXIST_VANISHED);
+        err = bpf_map_update_elem(&followed, &tgid, v, BPF_NOEXIST);
+        if (err == -PT_EEXIST)
+            return INS_NONE; // another writer won; its own path decides
+        return err;
     }
-    bpf_map_update_elem(&followed, &tgid, v, BPF_ANY);
-    stat(STAT_INVARIANT_REPLACED);
-    emit(EV_REPLACED, task, v->start_ns, v->creator_tgid, v->exec_rev);
 }
 
 SEC("tp_btf/sched_process_fork")
@@ -170,16 +197,14 @@ int BPF_PROG(handle_fork, struct task_struct *parent, struct task_struct *child)
         .start_ns = BPF_CORE_READ(child, start_boottime),
         .creator_tgid = creator,
     };
-    long err = bpf_map_update_elem(&followed, &tgid, &v, BPF_NOEXIST);
+    // The tracepoint fires before wake_up_new_task, so the child cannot have
+    // exited yet and no live recheck is needed here.
+    long err = insert_followed(child, tgid, &v);
     if (err == -PT_E2BIG || err == -PT_ENOMEM) {
         overflow(child, creator);
         return 0;
     }
-    if (err == -PT_EEXIST) {
-        eexist_rule(child, tgid, &v);
-        return 0;
-    }
-    if (err == 0) {
+    if (err == INS_ADDED) {
         stat(STAT_FORK_ADDED);
         emit(EV_FORK, child, v.start_ns, creator, 0);
     }
@@ -262,18 +287,15 @@ int bootstrap_task(struct bpf_iter__task *ctx)
         g.creator_tgid = parent;
     }
 
-    long err = bpf_map_update_elem(&followed, &tgid, &g, BPF_NOEXIST);
-    if (err == -PT_EEXIST) {
-        eexist_rule(task, tgid, &g);
-        return 0;
-    }
+    long err = insert_followed(task, tgid, &g);
     if (err == -PT_E2BIG || err == -PT_ENOMEM) {
         overflow(task, g.creator_tgid);
         return 0;
     }
-    if (err)
+    if (err != INS_ADDED && err != INS_REPLACED)
         return 0;
-    stat(STAT_BOOT_INSERTED);
+    if (err == INS_ADDED)
+        stat(STAT_BOOT_INSERTED);
 
     // do_exit decrements live before sched_process_exit runs: either this
     // read sees 0, or handle_exit runs after our insert and deletes the

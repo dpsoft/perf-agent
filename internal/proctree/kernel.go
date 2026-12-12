@@ -19,11 +19,12 @@ type Gen struct {
 // kernelStats mirrors proctree_stats, summed over CPUs.
 type kernelStats struct {
 	ForkAdded, OverflowAttempts, EExistSame, InvariantReplaced, ExecBumped,
-	ExitDeleted, BootInserted, BootRecheckDeleted, RingLost uint64
+	ExitDeleted, BootInserted, BootRecheckDeleted, RingLost,
+	EExistVanished, EExistKeptNewer uint64
 }
 
 // statCount is STAT_MAX in proctree.bpf.c.
-const statCount = 9
+const statCount = 11
 
 const rootSeeded = 1
 
@@ -112,6 +113,7 @@ func (kt *kernelTree) stats() (kernelStats, error) {
 		ForkAdded: sums[0], OverflowAttempts: sums[1], EExistSame: sums[2],
 		InvariantReplaced: sums[3], ExecBumped: sums[4], ExitDeleted: sums[5],
 		BootInserted: sums[6], BootRecheckDeleted: sums[7], RingLost: sums[8],
+		EExistVanished: sums[9], EExistKeptNewer: sums[10],
 	}, nil
 }
 

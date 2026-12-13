@@ -2,12 +2,14 @@ package gpuprobe
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/dpsoft/perf-agent/internal/proctree"
+	"github.com/dpsoft/perf-agent/unwind/interp"
 )
 
 // epochRegistrar is a fake registrar for follow mode: RegisterFenced publishes
@@ -205,4 +207,103 @@ func TestNonFollowRegistryIsUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
 	require.True(t, r.ready(7))
+}
+
+// A request paused after it took its owner, while a newer owner registers,
+// must publish nothing when it resumes.
+func TestARequestPausedAfterOwnerForPublishesNothingStale(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	const pid = 7
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	r.afterOwnerFor = func(uint32) {
+		if first.CompareAndSwap(false, true) { // only R1 pauses; later requests pass
+			close(paused)
+			<-resume
+		}
+	}
+	done := make(chan struct{})
+	go func() { r.note(pid); close(done) }() // R1 holds epoch 1
+	<-paused
+	e2 := transition(t, r, k, owners, proctree.Gen{TGID: pid, StartNS: 2})
+	_, err := r.registerNow(pid) // epoch 2 publishes its entry and tables
+	require.NoError(t, err)
+	unregs := reg.unregCount(pid)
+	close(resume)
+	<-done
+	time.Sleep(30 * time.Millisecond)
+
+	e, state, ok := entryOf(r, pid)
+	require.True(t, ok)
+	require.Equal(t, e2, e, "a request that held epoch 1 overwrote epoch 2's entry")
+	require.Equal(t, pidReady, state)
+	require.Equal(t, unregs, reg.unregCount(pid), "epoch 2's tables were released")
+}
+
+// A registration whose owner changed after it returned, but before its
+// completion was recorded, must not recreate an entry for the old epoch.
+func TestACompletionAfterATransitionDoesNotRecreateTheOldEntry(t *testing.T) {
+	r, _, k, owners := followRegistry(t, 0)
+	const pid = 7
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	r.beforeComplete = func(uint32) {
+		r.beforeComplete = nil
+		transition(t, r, k, owners, proctree.Gen{TGID: pid, StartNS: 2})
+	}
+	_, _ = r.registerNow(pid) // epoch 1 registers, then the owner changes
+	if e, _, ok := entryOf(r, pid); ok {
+		_, cur, _ := owners.Current(pid)
+		require.Equal(t, cur, e, "an entry for the old epoch was recreated")
+	}
+}
+
+// The kernel's generation changed but no lifecycle callback has run yet: a
+// batch must not reuse the old generation's entry; it adopts the new owner,
+// which releases the old tables, and registers again.
+func TestABatchAfterAGenerationChangeAdoptsTheNewOwner(t *testing.T) {
+	r, reg, k, _ := followRegistry(t, 0)
+	const pid = 7
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	_, err := r.registerNow(pid)
+	require.NoError(t, err)
+	e1, _, _ := entryOf(r, pid)
+
+	k.set(proctree.Gen{TGID: pid, StartNS: 2}) // no transition delivered
+	r.note(pid)
+	require.Eventually(t, func() bool {
+		e, st, ok := entryOf(r, pid)
+		return ok && e != e1 && st == pidReady
+	}, time.Second, 5*time.Millisecond, "the batch reused the old generation's entry")
+	require.Equal(t, 1, reg.unregCount(pid), "the old generation's tables were not released")
+}
+
+// A failed ownership query fails closed: no entry, no registration.
+func TestABatchWhoseOwnerQueryFailsRegistersNothing(t *testing.T) {
+	reg := newEpochRegistrar()
+	owners := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) {
+		return proctree.Gen{}, false, errStaleOwner
+	})
+	r := newPIDRegistry(reg, 0)
+	failures := 0
+	r.setOwners(owners, func() { failures++ })
+	t.Cleanup(r.close)
+	require.False(t, r.note(7))
+	_, _, ok := entryOf(r, 7)
+	require.False(t, ok)
+	require.Equal(t, 1, failures)
+}
+
+// The registrar's last word: an interpreter enrolment refused as stale, or an
+// owner gone by the end, is a stale registration, not a success.
+func TestFencedOutcomeReportsAStaleInterpreterEnrolment(t *testing.T) {
+	n, err := fencedOutcome(3, interp.EnrollResult{Stale: true}, true)
+	require.ErrorIs(t, err, errStaleOwner)
+	require.Zero(t, n)
+	n, err = fencedOutcome(3, interp.EnrollResult{Recognised: true}, false)
+	require.ErrorIs(t, err, errStaleOwner)
+	require.Zero(t, n)
+	n, err = fencedOutcome(3, interp.EnrollResult{Recognised: true}, true)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
 }

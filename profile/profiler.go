@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/internal/bpfstack"
 	"github.com/dpsoft/perf-agent/internal/perfdata"
 	"github.com/dpsoft/perf-agent/internal/perfevent"
@@ -30,6 +31,7 @@ type Profiler struct {
 	sampleRate       int
 	labels           map[string]string
 	perfData         *perfdata.Writer // optional, nil when --perf-data-output not set
+	follow           *proctree.Tracker // non-nil: follow mode
 }
 
 // stackBuilder accumulates symbolized stack frames
@@ -53,7 +55,13 @@ func (s *stackBuilder) append(f pprof.Frame) {
 // cfg.KernelStacks). When false, kernel-stack capture is fully bypassed
 // at sample time; the CollectKernel bit on each pid_config entry is a
 // no-op. When true, kernel stacks are captured for matched samples.
-func NewProfiler(pid int, systemWide bool, cpus []uint, tags []string, sampleRate int, labels map[string]string, perfData *perfdata.Writer, eventSpec *perfevent.EventSpec, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*Profiler, error) {
+//
+// follow, when non-nil, is follow mode: the BPF program admits the tracker's
+// followed set (its map replaces this object's), the per-PID filter is not
+// used, every sample is labelled with its pid and comm, and the address
+// cache follows the set's lifecycle through an owner-fenced subscriber.
+// Subscribe happens here, before the agent's single follow.Run.
+func NewProfiler(pid int, systemWide bool, cpus []uint, tags []string, sampleRate int, labels map[string]string, perfData *perfdata.Writer, eventSpec *perfevent.EventSpec, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool, follow *proctree.Tracker) (*Profiler, error) {
 	spec, err := loadPerf()
 	if err != nil {
 		return nil, fmt.Errorf("load profile spec: %w", err)
@@ -70,13 +78,22 @@ func NewProfiler(pid int, systemWide bool, cpus []uint, tags []string, sampleRat
 		return nil, fmt.Errorf("set kernel_stacks_enabled: %w", err)
 	}
 
+	var opts *ebpf.CollectionOptions
+	if follow != nil {
+		if err := spec.Variables["follow_mode"].Set(true); err != nil {
+			return nil, fmt.Errorf("set follow_mode: %w", err)
+		}
+		opts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": follow.Map()}}
+	}
+
 	objs := &perfObjects{}
-	if err := spec.LoadAndAssign(objs, nil); err != nil {
+	if err := spec.LoadAndAssign(objs, opts); err != nil {
 		return nil, fmt.Errorf("load profile objects: %w", err)
 	}
 
-	// Only configure PID filter for targeted mode
-	if !systemWide {
+	// Only configure PID filter for targeted mode; follow mode admits the
+	// followed set instead.
+	if !systemWide && follow == nil {
 		config := perfPidConfig{
 			Type:          0,
 			CollectUser:   1,
@@ -115,6 +132,11 @@ func NewProfiler(pid int, systemWide bool, cpus []uint, tags []string, sampleRat
 		sampleRate:       sampleRate,
 		labels:           labels,
 		perfData:         perfData,
+		follow:           follow,
+	}
+	if follow != nil {
+		follow.Subscribe(newFPFollower(resolver, proctree.NewOwners(follow.Current)))
+		return pr, nil
 	}
 
 	// Mappings are read at COLLECT time, which is after the capture window has
@@ -320,13 +342,17 @@ func (pr *Profiler) CollectAndWrite(outputPath string) error {
 }
 
 func (pr *Profiler) createSample(sb *stackBuilder, value uint64, pid int) pprof.ProfileSample {
-	return pprof.ProfileSample{
+	s := pprof.ProfileSample{
 		Pid:         uint32(pid),
 		Aggregation: pprof.SampleAggregated,
 		SampleType:  pprof.SampleTypeCpu,
 		Stack:       sb.stack,
 		Value:       value,
 	}
+	if pr.follow != nil {
+		s.Labels = pr.follow.SampleLabels(uint32(pid))
+	}
+	return s
 }
 
 // SetCapture supplies metadata for the next collection; call before Collect.

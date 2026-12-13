@@ -275,3 +275,31 @@ int bootstrap_task(struct bpf_iter__task *ctx)
     }
     return 0;
 }
+
+// gen_rec is one gen_query record: the generation of the visited task's
+// thread group.
+struct gen_rec {
+    __u32 tgid;
+    __u32 pad;
+    __u64 start_ns;
+};
+
+const struct gen_rec *unused_gen_rec __attribute__((unused));
+
+// gen_query is read-only: userspace attaches it to one process through a
+// pidfd (bpf_iter_link_info.task.pid_fd) and reads which generation that
+// process is, in the kernel's own nanoseconds. It visits every thread of the
+// group, so each read yields one identical record per thread.
+SEC("iter/task")
+int gen_query(struct bpf_iter__task *ctx)
+{
+    struct task_struct *task = ctx->task;
+    if (!task)
+        return 0;
+    struct gen_rec r = {
+        .tgid = BPF_CORE_READ(task, tgid),
+        .start_ns = BPF_CORE_READ(task, group_leader, start_boottime),
+    };
+    bpf_seq_write(ctx->meta->seq, &r, sizeof(r));
+    return 0;
+}

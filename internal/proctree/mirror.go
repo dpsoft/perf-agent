@@ -99,6 +99,7 @@ type tombstone struct {
 // delivers nothing and tears nothing down.
 type mirror struct {
 	now  func() time.Time
+	ttl  time.Duration
 	subs []Subscriber
 
 	members map[Gen]*Member
@@ -122,6 +123,7 @@ type mirror struct {
 func newMirror(now func() time.Time, subs []Subscriber) *mirror {
 	return &mirror{
 		now:          now,
+		ttl:          tombstoneTTL,
 		subs:         subs,
 		members:      make(map[Gen]*Member),
 		current:      make(map[uint32]Gen),
@@ -262,7 +264,7 @@ func (m *mirror) expire(now time.Time) {
 	var due []Gen
 	for e := m.tombs.Front(); e != nil; {
 		t := e.Value.(tombstone)
-		if now.Sub(t.at) < tombstoneTTL {
+		if now.Sub(t.at) < m.ttl {
 			break
 		}
 		next := e.Next()
@@ -348,6 +350,27 @@ func (m *mirror) overflow(g Gen, comm string) {
 }
 
 func (m *mirror) freeze() { m.frozen = true }
+
+// currentMembers returns the current generation of every TGID that has one,
+// ordered by TGID.
+func (m *mirror) currentMembers() []Member {
+	out := make([]Member, 0, len(m.members))
+	for g, mem := range m.members {
+		if m.isCurrent(g) {
+			out = append(out, *mem)
+		}
+	}
+	slices.SortFunc(out, func(a, b Member) int { return cmp.Compare(a.TGID, b.TGID) })
+	return out
+}
+
+// replayAdded delivers Added for every current member, in TGID order. A
+// subscriber that attaches after the mirror was seeded starts from it.
+func (m *mirror) replayAdded() {
+	for _, mem := range m.currentMembers() {
+		m.deliverAdded(mem)
+	}
+}
 
 func (m *mirror) tombstoneLen() int { return m.tombs.Len() }
 

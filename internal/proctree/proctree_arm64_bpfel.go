@@ -26,6 +26,13 @@ type proctreeFollowedVal struct {
 	ExecRev     uint32
 }
 
+type proctreeGenRec struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type proctreeProctreeEvent struct {
 	_           structs.HostLayout
 	Kind        uint32
@@ -52,12 +59,14 @@ const (
 	proctreeMapProctreeStats       = "proctree_stats"
 	proctreeMapRootGen             = "root_gen"
 	proctreeProgBootstrapTask      = "bootstrap_task"
+	proctreeProgGenQuery           = "gen_query"
 	proctreeProgHandleExec         = "handle_exec"
 	proctreeProgHandleExit         = "handle_exit"
 	proctreeProgHandleFork         = "handle_fork"
 	proctreeVarRootTgid            = "root_tgid"
 	proctreeVarUnusedFollowedKey   = "unused_followed_key"
 	proctreeVarUnusedFollowedVal   = "unused_followed_val"
+	proctreeVarUnusedGenRec        = "unused_gen_rec"
 	proctreeVarUnusedProctreeEvent = "unused_proctree_event"
 	proctreeVarUnusedRootGenVal    = "unused_root_gen_val"
 )
@@ -105,6 +114,7 @@ type proctreeSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type proctreeProgramSpecs struct {
 	BootstrapTask *ebpf.ProgramSpec `ebpf:"bootstrap_task"`
+	GenQuery      *ebpf.ProgramSpec `ebpf:"gen_query"`
 	HandleExec    *ebpf.ProgramSpec `ebpf:"handle_exec"`
 	HandleExit    *ebpf.ProgramSpec `ebpf:"handle_exit"`
 	HandleFork    *ebpf.ProgramSpec `ebpf:"handle_fork"`
@@ -127,6 +137,7 @@ type proctreeVariableSpecs struct {
 	RootTgid            *ebpf.VariableSpec `ebpf:"root_tgid"`
 	UnusedFollowedKey   *ebpf.VariableSpec `ebpf:"unused_followed_key"`
 	UnusedFollowedVal   *ebpf.VariableSpec `ebpf:"unused_followed_val"`
+	UnusedGenRec        *ebpf.VariableSpec `ebpf:"unused_gen_rec"`
 	UnusedProctreeEvent *ebpf.VariableSpec `ebpf:"unused_proctree_event"`
 	UnusedRootGenVal    *ebpf.VariableSpec `ebpf:"unused_root_gen_val"`
 }
@@ -173,6 +184,7 @@ type proctreeVariables struct {
 	RootTgid            *ebpf.Variable `ebpf:"root_tgid"`
 	UnusedFollowedKey   *ebpf.Variable `ebpf:"unused_followed_key"`
 	UnusedFollowedVal   *ebpf.Variable `ebpf:"unused_followed_val"`
+	UnusedGenRec        *ebpf.Variable `ebpf:"unused_gen_rec"`
 	UnusedProctreeEvent *ebpf.Variable `ebpf:"unused_proctree_event"`
 	UnusedRootGenVal    *ebpf.Variable `ebpf:"unused_root_gen_val"`
 }
@@ -182,6 +194,7 @@ type proctreeVariables struct {
 // It can be passed to loadProctreeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type proctreePrograms struct {
 	BootstrapTask *ebpf.Program `ebpf:"bootstrap_task"`
+	GenQuery      *ebpf.Program `ebpf:"gen_query"`
 	HandleExec    *ebpf.Program `ebpf:"handle_exec"`
 	HandleExit    *ebpf.Program `ebpf:"handle_exit"`
 	HandleFork    *ebpf.Program `ebpf:"handle_fork"`
@@ -190,6 +203,7 @@ type proctreePrograms struct {
 func (p *proctreePrograms) Close() error {
 	return _ProctreeClose(
 		p.BootstrapTask,
+		p.GenQuery,
 		p.HandleExec,
 		p.HandleExit,
 		p.HandleFork,

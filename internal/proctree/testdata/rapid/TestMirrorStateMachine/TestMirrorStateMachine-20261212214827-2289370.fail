@@ -1,0 +1,37 @@
+# 2026/12/12 21:48:27.850387 [TestMirrorStateMachine] [rapid] draw action: "fork"
+# 2026/12/12 21:48:27.850394 [TestMirrorStateMachine] [rapid] draw tgid: 1
+# 2026/12/12 21:48:27.850396 [TestMirrorStateMachine] [rapid] draw dt: 1
+# 2026/12/12 21:48:27.850398 [TestMirrorStateMachine] [rapid] draw deliver: true
+# 2026/12/12 21:48:27.850401 [TestMirrorStateMachine] [rapid] draw action: "exit"
+# 2026/12/12 21:48:27.850405 [TestMirrorStateMachine] [rapid] draw gen: proctree.Gen{TGID:0x1, StartNS:0x65}
+# 2026/12/12 21:48:27.850413 [TestMirrorStateMachine] [rapid] draw deliver: true
+# 2026/12/12 21:48:27.850419 [TestMirrorStateMachine] [rapid] draw action: "wrapHistory"
+# 2026/12/12 21:48:27.855291 [TestMirrorStateMachine] [rapid] draw action: "replayLate"
+# 2026/12/12 21:48:27.855309 [TestMirrorStateMachine] [rapid] draw late: proctree.event{kind:0x1, gen:proctree.Gen{TGID:0x1, StartNS:0x65}, creator:0x1, execRev:0x0, comm:""}
+# 2026/12/12 21:48:27.855318 [TestMirrorStateMachine] Added {1 101} twice
+# 
+v0.4.8#6042011406097003871
+0x1084210842108
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0
+0x0
+0x0
+0x0
+0x1
+0x1084210842108
+0x0
+0x1
+0x0
+0x0
+0x1
+0x1084210842108
+0x9867f1f40f739
+0x8
+0x1084210842108
+0x6b74f03291620
+0x5
+0x0
+0x0

@@ -184,10 +184,11 @@ jobs:
           sudo env PATH="$PATH" LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH" \
             "$(which go)" test -v -timeout 15m \
             ./cpu/... ./profile/... ./offcpu/... ./pyunwind/... ./unwind/dwarfagent/... \
+            ./internal/proctree/... \
             2>&1 | tee /tmp/privileged-unit.log
           test "${PIPESTATUS[0]}" -eq 0 || exit 1
           # A pass that skipped the very tests it exists to run is not a pass.
-          for t in TestPerfDwarfLoads TestProfilerEndToEnd TestOffCPUProfilerEndToEnd; do
+          for t in TestPerfDwarfLoads TestProfilerEndToEnd TestOffCPUProfilerEndToEnd TestTrackerLoads; do
             if grep -q "^--- SKIP: $t" /tmp/privileged-unit.log; then
               echo "::error::$t SKIPPED in the privileged pass; it is covering nothing"
               exit 1

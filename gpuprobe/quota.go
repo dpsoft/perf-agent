@@ -122,10 +122,17 @@ func (q *quotaState) bootstrap(follow FollowSource, dev, ino uint64, ledgerCap i
 	}
 	for _, g := range gens {
 		cur, ok, err := follow.Current(g.TGID)
+		if exhausted(err) {
+			return outOfDescriptors(err)
+		}
 		if err == nil && (!ok || cur != g) {
 			continue // an old generation the map still holds, not a live worker
 		}
-		if mapped, merr := quotaMapsShim(g.TGID, dev, ino); merr == nil && !mapped {
+		mapped, merr := quotaMapsShim(g.TGID, dev, ino)
+		if exhausted(merr) {
+			return outOfDescriptors(merr)
+		}
+		if merr == nil && !mapped {
 			continue
 		}
 		k := gpuquota.Key{TGID: g.TGID, StartNS: g.StartNS}
@@ -146,22 +153,41 @@ func (q *quotaState) bootstrap(follow FollowSource, dev, ino uint64, ledgerCap i
 // startup, because the set can then not be accounted for.
 func (q *quotaState) watchBootstrapped(follow FollowSource, g proctree.Gen, k gpuquota.Key) error {
 	fd, err := quotaOpenPidfd(int(g.TGID))
+	if exhausted(err) {
+		return outOfDescriptors(err)
+	}
 	if err != nil {
-		if errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE) {
-			return fmt.Errorf("--gpu-max-workers: out of file descriptors while accounting the running workers: %w", err)
-		}
 		return nil
 	}
 	again, ok, cerr := follow.Current(g.TGID)
 	exited, xerr := pidfd.Exited(fd)
+	if exhausted(cerr) || exhausted(xerr) {
+		_ = unix.Close(fd)
+		return outOfDescriptors(errors.Join(cerr, xerr))
+	}
 	if cerr != nil || !ok || again != g || xerr != nil || exited {
 		_ = unix.Close(fd)
 		return nil
 	}
 	if err := q.watch.Add(k, fd); err == nil {
 		q.ledger.MarkWatched(k)
+	} else if exhausted(err) {
+		return outOfDescriptors(err)
 	}
 	return nil
+}
+
+// exhausted reports descriptor exhaustion anywhere in err's chain. The
+// bootstrap's own pidfds can take the last free descriptor, and every step
+// after that (a follow query, a maps read, the watch) can then fail with it:
+// that is never an ordinary unwatched worker, because the set can then not
+// be accounted for.
+func exhausted(err error) bool {
+	return err != nil && (errors.Is(err, unix.EMFILE) || errors.Is(err, unix.ENFILE))
+}
+
+func outOfDescriptors(err error) error {
+	return fmt.Errorf("--gpu-max-workers: out of file descriptors while accounting the running workers: %w", err)
 }
 
 // cfiAllowedGen is the follower's quota gate.

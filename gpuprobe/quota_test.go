@@ -2,6 +2,7 @@ package gpuprobe
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -288,4 +289,58 @@ func TestGrantedStubChecksHealthAtLeastEverySecond(t *testing.T) {
 	n, err := strconv.Atoi(string(m[1]))
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, n, 6, "about 6 s of run must see at least 6 health checks; got %d", n)
+}
+
+// exhaustingFollow fails pid's n-th Current call onwards with err, the way
+// the real query fails when the bootstrap's own pidfd took the last free
+// descriptor.
+type exhaustingFollow struct {
+	grantFollow
+	mu    sync.Mutex
+	pid   uint32
+	after int
+	calls int
+	err   error
+}
+
+func (f *exhaustingFollow) Current(pid uint32) (proctree.Gen, bool, error) {
+	g, ok, err := f.grantFollow.Current(pid)
+	if pid != f.pid {
+		return g, ok, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.calls > f.after {
+		return proctree.Gen{}, false, fmt.Errorf("open task iterator: %w", f.err)
+	}
+	return g, ok, err
+}
+
+func TestBootstrapDescriptorExhaustionInValidationFailsAndCleansUp(t *testing.T) {
+	for _, errno := range []error{unix.EMFILE, unix.ENFILE} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			a := sleeper(t)
+			pa := uint32(a.Process.Pid) //nolint:gosec // a pid fits
+			withQuotaSeams(t, func(uint32) (bool, error) { return true, nil }, nil)
+			f := &exhaustingFollow{grantFollow: *newGrantFollow(), pid: pa, after: 1, err: errno}
+			f.follow(pa, 5)
+			before := openPidfds(t)
+			_, err := startTestQuota(t, quotaCfg(t, f, 16))
+			require.ErrorIs(t, err, errno)
+			grantAddr, enrollAddr := shimAddrs(t)
+			assert.True(t, bindable(t, grantAddr) && bindable(t, enrollAddr), "endpoints left bound")
+			assert.Equal(t, before, openPidfds(t), "the bootstrap pidfd leaked")
+		})
+	}
+}
+
+func TestBootstrapDescriptorExhaustionInMapsFails(t *testing.T) {
+	a := sleeper(t)
+	pa := uint32(a.Process.Pid) //nolint:gosec // a pid fits
+	withQuotaSeams(t, func(uint32) (bool, error) { return false, fmt.Errorf("open maps: %w", unix.EMFILE) }, nil)
+	f := newGrantFollow()
+	f.follow(pa, 5)
+	_, err := startTestQuota(t, quotaCfg(t, f, 16))
+	require.ErrorIs(t, err, unix.EMFILE)
 }

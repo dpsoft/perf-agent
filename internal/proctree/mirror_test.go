@@ -453,3 +453,39 @@ func TestFrozenDropForgetsDeliveryRecord(t *testing.T) {
 	}
 	require.LessOrEqual(t, len(m.delivered), 65536)
 }
+
+// A process's name outlives its membership: a sample collected after the
+// process exited, and after its tombstone expired, still has its comm.
+func TestCommOutlivesTheMember(t *testing.T) {
+	m, clk, _ := newTestMirror()
+	ev := fork(7, 100)
+	ev.comm = "python3"
+	m.apply(ev)
+	ex := execEv(7, 100, 1)
+	ex.comm = "rust-workload"
+	m.apply(ex)
+	m.apply(exit(7, 100))
+	clk.advance(5 * time.Second)
+	m.expire(clk.now())
+
+	tr := &Tracker{mirror: m}
+	tr.publish()
+	require.Equal(t, "rust-workload", tr.Comm(7))
+}
+
+// A member found by reconciliation (the bootstrap's members among them) has
+// no fork event to carry its name: it is read when the member is added.
+func TestReconciledMemberHasItsComm(t *testing.T) {
+	m, _, rec := newTestMirror()
+	m.commOf = func(tgid uint32) string {
+		if tgid == 7 {
+			return "gunicorn"
+		}
+		return ""
+	}
+	m.reconcile(map[Gen]proctreeFollowedVal{{TGID: 7, StartNS: 100}: {CreatorTgid: 1}}, never)
+	require.Equal(t, []string{"added 7@100"}, rec.log)
+	tr := &Tracker{mirror: m}
+	tr.publish()
+	require.Equal(t, "gunicorn", tr.Comm(7))
+}

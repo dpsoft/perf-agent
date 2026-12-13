@@ -123,6 +123,14 @@ type mirror struct {
 
 	frozen bool
 	c      mirrorCounters
+
+	// comms is each followed TGID's last known name, kept after the member
+	// is gone (bounded by maxComms); commChanged queues updates for publish.
+	comms       map[uint32]string
+	commChanged []uint32
+	// commOf reads a live process's name, for members added without an
+	// event that carries it (reconciliation, the bootstrap). Nil reads none.
+	commOf func(tgid uint32) string
 }
 
 func newMirror(now func() time.Time, subs []Subscriber) *mirror {
@@ -157,6 +165,40 @@ func (m *mirror) seenNotNewer(g Gen) bool {
 	return ok && g.StartNS <= cur.StartNS
 }
 
+// maxComms bounds the names kept for processes that may have exited.
+const maxComms = 65536
+
+// noteComm records tgid's latest name, for samples collected after the
+// process is gone. Changes queue for the next publish.
+func (m *mirror) noteComm(tgid uint32, comm string) {
+	if comm == "" {
+		return
+	}
+	if m.comms == nil {
+		m.comms = map[uint32]string{}
+	}
+	if old, ok := m.comms[tgid]; ok && old == comm {
+		return
+	} else if !ok && len(m.comms) >= maxComms {
+		return
+	}
+	m.comms[tgid] = comm
+	m.commChanged = append(m.commChanged, tgid)
+}
+
+// takeCommChanges returns the names changed since the last call.
+func (m *mirror) takeCommChanges() map[uint32]string {
+	if len(m.commChanged) == 0 {
+		return nil
+	}
+	out := make(map[uint32]string, len(m.commChanged))
+	for _, tgid := range m.commChanged {
+		out[tgid] = m.comms[tgid]
+	}
+	m.commChanged = m.commChanged[:0]
+	return out
+}
+
 func (m *mirror) apply(ev event) {
 	switch ev.kind {
 	case evFork:
@@ -170,6 +212,7 @@ func (m *mirror) apply(ev event) {
 		mem.ExecRev = ev.execRev
 		if ev.comm != "" {
 			mem.Comm = ev.comm
+			m.noteComm(ev.gen.TGID, ev.comm)
 		}
 		m.deliverExec(*mem)
 	case evExit:
@@ -194,6 +237,7 @@ func (m *mirror) add(mem Member) bool {
 		m.c.StaleIgnored++
 		return false
 	}
+	m.noteComm(g.TGID, mem.Comm)
 	if e, ok := m.tombByPID[g.TGID]; ok && e.Value.(tombstone).gen != g {
 		// A new lifetime over a retained tombstone: the owner transition
 		// releases the old state, so the tombstone is cancelled, not torn
@@ -309,7 +353,11 @@ func (m *mirror) reconcile(live map[Gen]proctreeFollowedVal, confirmGone func(Ge
 		if _, ok := m.members[g]; ok {
 			continue
 		}
-		if m.add(Member{Gen: g, Creator: v.CreatorTgid, ExecRev: v.ExecRev}) {
+		var comm string
+		if m.commOf != nil {
+			comm = m.commOf(g.TGID)
+		}
+		if m.add(Member{Gen: g, Creator: v.CreatorTgid, ExecRev: v.ExecRev, Comm: comm}) {
 			m.c.RepairAdded++
 		}
 	}

@@ -74,6 +74,7 @@ type Tracker struct {
 
 	viewMu sync.RWMutex
 	view   map[uint32]Member // current member per TGID, for Comm and labels
+	comms  map[uint32]string // last known name per TGID, including exited ones
 
 	failMu   sync.Mutex
 	failures map[Signal]uint64
@@ -129,6 +130,7 @@ func Start(cfg Config) (*Tracker, error) {
 		freezeAck: 5 * time.Second,
 	}
 	t.mirror = newMirror(time.Now, nil)
+	t.mirror.commOf = procComm
 	t.mirror.ttl = cfg.TombstoneTTL
 
 	fail := func(err error) (*Tracker, error) {
@@ -273,11 +275,15 @@ func (t *Tracker) Members() []Member {
 	return out
 }
 
-// Comm is the last known command name of tgid's current member.
+// Comm is the last known command name of tgid: its current member's, or,
+// once the process is gone, the last one seen for it.
 func (t *Tracker) Comm(tgid uint32) string {
 	t.viewMu.RLock()
 	defer t.viewMu.RUnlock()
-	return t.view[tgid].Comm
+	if m, ok := t.view[tgid]; ok && m.Comm != "" {
+		return m.Comm
+	}
+	return t.comms[tgid]
 }
 
 // SampleLabels are the labels a sample of tgid carries in follow mode.
@@ -412,8 +418,15 @@ func (t *Tracker) publish() {
 	for _, m := range cur {
 		view[m.TGID] = m
 	}
+	changed := t.mirror.takeCommChanges()
 	t.viewMu.Lock()
 	t.view = view
+	if len(changed) > 0 {
+		if t.comms == nil {
+			t.comms = make(map[uint32]string, len(changed))
+		}
+		maps.Copy(t.comms, changed)
+	}
 	t.viewMu.Unlock()
 }
 
@@ -578,4 +591,13 @@ func cloneReport(r Report) Report {
 	r.Overflow = append([]OverflowEntry(nil), r.Overflow...)
 	r.Failures = maps.Clone(r.Failures)
 	return r
+}
+
+// procComm reads /proc/<tgid>/comm, or "" when the process is gone.
+func procComm(tgid uint32) string {
+	b, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(tgid), 10) + "/comm")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }

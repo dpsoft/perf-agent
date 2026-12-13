@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/perfagent"
 	"os"
 	"strconv"
@@ -83,5 +84,49 @@ func TestFollowChildrenFlagReachesTheConfig(t *testing.T) {
 	}
 	if !cfg.FollowChildren {
 		t.Fatal("--follow-children did not set Config.FollowChildren")
+	}
+}
+
+func TestMainParsesGPUMaxWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		spec             string
+		min, max, ledger int
+		want             gpuquota.Limit
+		wantLedger       int
+		err              string
+	}{
+		{spec: "4", want: gpuquota.Limit{Count: 4}},
+		{spec: "10%", min: 1, max: 8, want: gpuquota.Limit{Percent: 10, Min: 1, Max: 8}},
+		{spec: "10%", want: gpuquota.Limit{Percent: 10}},
+		{spec: "4", ledger: 128, want: gpuquota.Limit{Count: 4}, wantLedger: 128},
+		{spec: "4", min: 1, err: "--gpu-max-workers-min and --gpu-max-workers-max need a percentage"},
+		{spec: "", max: 3, err: "--gpu-max-workers-min and --gpu-max-workers-max need --gpu-max-workers"},
+		{spec: "", ledger: 10, err: "--gpu-max-workers-ledger needs --gpu-max-workers"},
+		{spec: "x", err: "--gpu-max-workers"},
+	} {
+		opts, err := gpuMaxWorkersOptions(tc.spec, tc.min, tc.max, tc.ledger)
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%q min=%d max=%d ledger=%d: err %v, want %q", tc.spec, tc.min, tc.max, tc.ledger, err, tc.err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.spec, err)
+			continue
+		}
+		cfg := perfagent.DefaultConfig()
+		for _, o := range opts {
+			o(cfg)
+		}
+		if cfg.GPUMaxWorkers == nil || *cfg.GPUMaxWorkers != tc.want {
+			t.Errorf("%q: GPUMaxWorkers %+v, want %+v", tc.spec, cfg.GPUMaxWorkers, tc.want)
+		}
+		if cfg.GPUMaxWorkersLedger != tc.wantLedger {
+			t.Errorf("%q: ledger %d, want %d", tc.spec, cfg.GPUMaxWorkersLedger, tc.wantLedger)
+		}
+	}
+	if opts, err := gpuMaxWorkersOptions("", 0, 0, 0); err != nil || len(opts) != 0 {
+		t.Errorf("no flags: %d options, %v", len(opts), err)
 	}
 }

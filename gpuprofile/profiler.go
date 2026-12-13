@@ -61,6 +61,9 @@ type Config struct {
 	// its CFI registrations by owner epoch. Nil keeps today's behaviour.
 	Follow *proctree.Tracker
 
+	// Quota, with Follow, turns on --gpu-max-workers. Nil: no cap.
+	Quota *gpuprobe.QuotaConfig
+
 	// Symbolizer resolves the instruction pointers of a sampled launch's
 	// captured stack. The agent passes its own, so the GPU stacks resolve
 	// through the same module index and caches as the CPU ones. Nil disables
@@ -225,6 +228,7 @@ func New(cfg Config) (*Profiler, error) {
 		PID:                       cfg.PID,
 		EagerPIDs:                 eager,
 		Follow:                    follow,
+		Quota:                     cfg.Quota,
 		Backend:                   gpu.BackendCUPTI,
 		Sink:                      timeline,
 		Symbolizer:                cfg.Symbolizer,

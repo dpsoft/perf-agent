@@ -259,7 +259,7 @@ func TestFollowReportSumsUnwindTableStats(t *testing.T) {
 	defer func(w io.Writer, f int) { log.SetOutput(w); log.SetFlags(f) }(log.Writer(), log.Flags())
 	log.SetOutput(&buf)
 	log.SetFlags(0)
-	a.logFollowReport(0, []any{a.cpuProfiler, a.offcpuProfiler})
+	a.logFollowReport(0, nil, []any{a.cpuProfiler, a.offcpuProfiler})
 	require.Contains(t, buf.String(), "follow: unwind tables: 4 poisoned commit(s), 2 leaked lease(s)")
 }
 

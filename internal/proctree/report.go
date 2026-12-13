@@ -33,6 +33,8 @@ type Report struct {
 
 	Failures       map[Signal]uint64
 	GPUNotFollowed uint64
+	// GPUWorkers are the --gpu-max-workers report lines, printed last.
+	GPUWorkers []string
 
 	// Filled by the agent from the profilers' unwind-table trackers: CFI
 	// commits that could neither finish nor roll back, and table leases
@@ -88,5 +90,5 @@ func (r Report) Lines() []string {
 		fmt.Sprintf("gpu_not_followed: %d", r.GPUNotFollowed),
 		fmt.Sprintf("unwind tables: %d poisoned commit(s), %d leaked lease(s)", r.PoisonedCommits, r.LeakedLeases),
 	)
-	return lines
+	return append(lines, r.GPUWorkers...)
 }

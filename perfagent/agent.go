@@ -228,12 +228,13 @@ func (a *Agent) stopGPU() {
 // interpreter workers, so failures those workers count late are in it.
 // gpuNotFollowed is read while the GPU maps are still open; profs are the
 // profilers as they were before cleanup cleared them.
-func (a *Agent) logFollowReport(gpuNotFollowed uint64, profs []any) {
+func (a *Agent) logFollowReport(gpuNotFollowed uint64, gpuWorkers []string, profs []any) {
 	if a.followCtl == nil {
 		return
 	}
 	r := a.followCtl.Report()
 	r.GPUNotFollowed = gpuNotFollowed
+	r.GPUWorkers = gpuWorkers
 	for _, p := range profs {
 		if u, ok := p.(unwindTableStatser); ok {
 			st := u.UnwindTableStats()
@@ -264,6 +265,54 @@ func New(opts ...Option) (*Agent, error) {
 	a := &Agent{config: config}
 
 	return a, nil
+}
+
+// validateGPUMaxWorkers checks the --gpu-max-workers options.
+func (c *Config) validateGPUMaxWorkers() error {
+	if c.GPUMaxWorkers == nil {
+		if c.gpuMaxWorkersLedgerSet {
+			return errors.New("--gpu-max-workers-ledger needs --gpu-max-workers")
+		}
+		return nil
+	}
+	if !c.FollowChildren || !c.EnableGPU {
+		return errors.New("--gpu-max-workers needs --follow-children and --gpu")
+	}
+	l := *c.GPUMaxWorkers
+	if c.gpuMaxWorkersPercent {
+		switch {
+		case l.Percent < 1 || l.Percent > 100:
+			return errors.New("--gpu-max-workers percentage must be between 1 and 100")
+		case l.Min < 0 || l.Max < 0:
+			return errors.New("--gpu-max-workers-min and --gpu-max-workers-max must not be negative")
+		case l.Max > 0 && l.Min > l.Max:
+			return errors.New("--gpu-max-workers-min is greater than --gpu-max-workers-max")
+		}
+	} else {
+		switch {
+		case l.Count < 1:
+			return errors.New("--gpu-max-workers must be at least 1")
+		case l.Min != 0 || l.Max != 0:
+			return errors.New("--gpu-max-workers-min and --gpu-max-workers-max need a percentage")
+		}
+	}
+	if c.gpuMaxWorkersLedgerSet && (c.GPUMaxWorkersLedger < 1 || c.GPUMaxWorkersLedger > 65536) {
+		return errors.New("--gpu-max-workers-ledger must be between 1 and 65536")
+	}
+	return nil
+}
+
+// gpuQuota is the GPU consumer's quota configuration, nil without
+// --gpu-max-workers.
+func (c *Config) gpuQuota() *gpuprobe.QuotaConfig {
+	if c.GPUMaxWorkers == nil {
+		return nil
+	}
+	return &gpuprobe.QuotaConfig{
+		Limit:         *c.GPUMaxWorkers,
+		Ledger:        c.GPUMaxWorkersLedger,
+		HealthTimeout: c.GPUWorkerHealthTimeout,
+	}
 }
 
 // validate checks the configuration for errors.
@@ -344,6 +393,9 @@ func (c *Config) validate() error {
 
 	if c.FollowChildren && c.SystemWide {
 		return errors.New("--follow-children follows one process and its descendants; it cannot be combined with system-wide")
+	}
+	if err := c.validateGPUMaxWorkers(); err != nil {
+		return err
 	}
 
 	if c.PID == 0 && !c.SystemWide {
@@ -944,6 +996,7 @@ func (a *Agent) Start(ctx context.Context) error {
 			CaptureID:                 a.capture.ID,
 			ProtectedPaths:            a.config.outputPaths(),
 			Follow:                    a.followSrc,
+			Quota:                     a.config.gpuQuota(),
 		})
 		if err != nil {
 			a.cleanup()
@@ -1332,8 +1385,13 @@ func (a *Agent) cleanup() {
 	a.logDebuginfodStats()
 	a.logGPUStats()
 	var gpuNotFollowed uint64
+	var gpuWorkers []string
 	if a.gpuProfiler != nil {
-		gpuNotFollowed = a.gpuProfiler.Stats().NotFollowed
+		st := a.gpuProfiler.Stats()
+		gpuNotFollowed = st.NotFollowed
+		if st.Quota != nil {
+			gpuWorkers = st.Quota.Lines()
+		}
 	}
 	reportProfs := []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler}
 	if a.cpuProfiler != nil {
@@ -1361,7 +1419,7 @@ func (a *Agent) cleanup() {
 		a.pmuMonitor = nil
 	}
 	// The profilers have joined their workers: the report is final.
-	a.logFollowReport(gpuNotFollowed, reportProfs)
+	a.logFollowReport(gpuNotFollowed, gpuWorkers, reportProfs)
 	// The tracker last among the capture objects: every profiler above
 	// loaded its followed map.
 	if a.followCtl != nil {

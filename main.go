@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dpsoft/perf-agent/gpu/execlog"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/metrics"
 	"github.com/dpsoft/perf-agent/perfagent"
 
@@ -31,12 +32,17 @@ var (
 	flagPID            = flag.Int("pid", 0, "Target process ID to monitor")
 	flagAll            = flag.Bool("a", false, "System-wide profiling (all processes)")
 	flagFollowChildren = flag.Bool("follow-children", false, "Also profile every descendant of --pid, including processes it starts during the capture")
-	flagPerPID         = flag.Bool("per-pid", false, "Show per-PID breakdown (only with -a --pmu)")
-	flagDuration       = flag.Duration("duration", 10*time.Second, "Collection duration")
-	flagSampleRate     = flag.Int("sample-rate", 99, "CPU profiling sample rate in Hz")
-	flagProfileOutput  = flag.String("profile-output", "", "Output path for CPU profile (default: auto-generated)")
-	flagOffcpuOutput   = flag.String("offcpu-output", "", "Output path for off-CPU profile (default: auto-generated)")
-	flagGPU            = flag.Bool("gpu", false,
+	flagGPUMaxWorkers  = flag.String("gpu-max-workers", "",
+		"With --follow-children --gpu: let at most N, or P%, of the followed workers activate GPU profiling; the rest stay dormant. Workers must run the shim with PERFAGENT_GPU_ACTIVATION=grant")
+	flagGPUMaxWorkersMin    = flag.Int("gpu-max-workers-min", 0, "With --gpu-max-workers=P%: never allow fewer than this many workers")
+	flagGPUMaxWorkersMax    = flag.Int("gpu-max-workers-max", 0, "With --gpu-max-workers=P%: never allow more than this many workers (0: no bound)")
+	flagGPUMaxWorkersLedger = flag.Int("gpu-max-workers-ledger", 0, "With --gpu-max-workers: how many worker records the quota keeps, 1-65536 (default 4096)")
+	flagPerPID              = flag.Bool("per-pid", false, "Show per-PID breakdown (only with -a --pmu)")
+	flagDuration            = flag.Duration("duration", 10*time.Second, "Collection duration")
+	flagSampleRate          = flag.Int("sample-rate", 99, "CPU profiling sample rate in Hz")
+	flagProfileOutput       = flag.String("profile-output", "", "Output path for CPU profile (default: auto-generated)")
+	flagOffcpuOutput        = flag.String("offcpu-output", "", "Output path for off-CPU profile (default: auto-generated)")
+	flagGPU                 = flag.Bool("gpu", false,
 		"Enable GPU profiling alongside --profile/--offcpu. The target must ALREADY have loaded "+
 			"the CUPTI adapter through CUDA_INJECTION64_PATH: injection happens during cuInit and "+
 			"cannot be added to a live process, so set that variable before starting the workload "+
@@ -334,6 +340,34 @@ func runPrefetch() int {
 	return 0
 }
 
+// gpuMaxWorkersOptions turns the --gpu-max-workers flags into options. The
+// rest of the checks (it needs --follow-children and --gpu) are the agent's.
+func gpuMaxWorkersOptions(spec string, minN, maxN, ledger int) ([]perfagent.Option, error) {
+	if spec == "" {
+		if minN != 0 || maxN != 0 {
+			return nil, errors.New("--gpu-max-workers-min and --gpu-max-workers-max need --gpu-max-workers")
+		}
+		if ledger != 0 {
+			return nil, errors.New("--gpu-max-workers-ledger needs --gpu-max-workers")
+		}
+		return nil, nil
+	}
+	l, err := gpuquota.ParseLimit(spec, minN, maxN)
+	if err != nil {
+		return nil, err
+	}
+	var opts []perfagent.Option
+	if l.Count > 0 {
+		opts = append(opts, perfagent.WithGPUMaxWorkers(l.Count))
+	} else {
+		opts = append(opts, perfagent.WithGPUMaxWorkersPercent(l.Percent, l.Min, l.Max))
+	}
+	if ledger != 0 {
+		opts = append(opts, perfagent.WithGPUMaxWorkersLedger(ledger))
+	}
+	return opts, nil
+}
+
 func buildOptions() []perfagent.Option {
 	var opts []perfagent.Option
 
@@ -349,6 +383,11 @@ func buildOptions() []perfagent.Option {
 	if *flagFollowChildren {
 		opts = append(opts, perfagent.WithFollowChildren())
 	}
+	quotaOpts, err := gpuMaxWorkersOptions(*flagGPUMaxWorkers, *flagGPUMaxWorkersMin, *flagGPUMaxWorkersMax, *flagGPUMaxWorkersLedger)
+	if err != nil {
+		log.Fatal(err)
+	}
+	opts = append(opts, quotaOpts...)
 
 	// Validate mutually exclusive
 	if *flagPID != 0 && *flagAll {

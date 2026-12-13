@@ -1,0 +1,208 @@
+package gpuprobe
+
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/dpsoft/perf-agent/internal/proctree"
+)
+
+// epochRegistrar is a fake registrar for follow mode: RegisterFenced publishes
+// through the owner fence, and a PID's registration can be held open.
+type epochRegistrar struct {
+	mu       sync.Mutex
+	gates    map[uint32]chan struct{}
+	entered  chan uint32
+	installs map[uint32][]proctree.Epoch
+	unregs   map[uint32]int
+	binaries int
+}
+
+func newEpochRegistrar() *epochRegistrar {
+	return &epochRegistrar{gates: map[uint32]chan struct{}{}, installs: map[uint32][]proctree.Epoch{},
+		unregs: map[uint32]int{}, binaries: 2, entered: make(chan uint32, 16)}
+}
+
+func (f *epochRegistrar) hold(pid uint32) chan struct{} {
+	g := make(chan struct{})
+	f.mu.Lock()
+	f.gates[pid] = g
+	f.mu.Unlock()
+	return g
+}
+
+func (f *epochRegistrar) Register(pid uint32) (int, error) { return f.binaries, nil }
+
+func (f *epochRegistrar) RegisterFenced(pid uint32, e proctree.Epoch, owners *proctree.Owners) (int, error) {
+	f.mu.Lock()
+	g := f.gates[pid]
+	delete(f.gates, pid)
+	f.mu.Unlock()
+	if g != nil {
+		f.entered <- pid
+		<-g
+	}
+	ran, err := owners.Fenced(pid, e, func() error {
+		f.mu.Lock()
+		f.installs[pid] = append(f.installs[pid], e)
+		f.mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if !ran {
+		return 0, errStaleOwner
+	}
+	return f.binaries, nil
+}
+
+func (f *epochRegistrar) Unregister(pid uint32) error {
+	f.mu.Lock()
+	f.unregs[pid]++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *epochRegistrar) unregCount(pid uint32) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unregs[pid]
+}
+
+// kernelGen is the fake authoritative current(pid) the owners consult.
+type kernelGen struct {
+	mu   sync.Mutex
+	gens map[uint32]proctree.Gen
+}
+
+func (k *kernelGen) set(g proctree.Gen) { k.mu.Lock(); k.gens[g.TGID] = g; k.mu.Unlock() }
+func (k *kernelGen) current(pid uint32) (proctree.Gen, bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	g, ok := k.gens[pid]
+	return g, ok, nil
+}
+
+func followRegistry(t *testing.T, capacity int) (*pidRegistry, *epochRegistrar, *kernelGen, *proctree.Owners) {
+	t.Helper()
+	reg := newEpochRegistrar()
+	k := &kernelGen{gens: map[uint32]proctree.Gen{}}
+	owners := proctree.NewOwners(k.current)
+	r := newPIDRegistry(reg, capacity)
+	r.setOwners(owners, nil)
+	t.Cleanup(r.close)
+	return r, reg, k, owners
+}
+
+func entryOf(r *pidRegistry, pid uint32) (proctree.Epoch, pidRegState, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byPID[pid]
+	if !ok {
+		return 0, 0, false
+	}
+	return e.epoch, e.state, true
+}
+
+// transition moves pid to a newer generation the way the follower does:
+// Adopt under the owner lock, with the registry's detach.
+func transition(t *testing.T, r *pidRegistry, k *kernelGen, owners *proctree.Owners, g proctree.Gen) proctree.Epoch {
+	t.Helper()
+	k.set(g)
+	e, res, err := owners.Adopt(g, func() { r.detachPID(g.TGID) })
+	require.NoError(t, err)
+	require.Equal(t, proctree.AdoptNew, res)
+	return e
+}
+
+func TestAStaleRegistrationCannotMarkOrEraseANewerOwner(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	const pid = 7
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	slow := reg.hold(pid)
+	r.note(pid) // epoch 1, registering slowly on the worker
+	<-reg.entered
+
+	e2 := transition(t, r, k, owners, proctree.Gen{TGID: pid, StartNS: 2})
+	unregsAfterTransition := reg.unregCount(pid)
+	n, err := r.registerNow(pid) // epoch 2 registers at once
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+
+	close(slow) // epoch 1 completes now
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.work) == 0
+	}, time.Second, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+
+	e, state, ok := entryOf(r, pid)
+	require.True(t, ok, "the newer owner's entry was erased")
+	require.Equal(t, e2, e)
+	require.Equal(t, pidReady, state, "a stale result changed the newer owner's state")
+	require.Equal(t, unregsAfterTransition, reg.unregCount(pid), "epoch 2's tables were unregistered")
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	require.Equal(t, []proctree.Epoch{e2}, reg.installs[pid], "epoch 1's build was installed")
+}
+
+func TestSyncEnrollRacingATransitionDoesNotMarkTheNewEntry(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	const pid = 7
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	slow := reg.hold(pid)
+	outcome := make(chan enrollOutcome, 1)
+	go func() {
+		o, _ := r.enroll(pid) // the rendezvous for epoch 1, held mid-compile
+		outcome <- o
+	}()
+	<-reg.entered
+	e2 := transition(t, r, k, owners, proctree.Gen{TGID: pid, StartNS: 2})
+	_, err := r.registerNow(pid)
+	require.NoError(t, err)
+
+	close(slow)
+	require.Equal(t, enrollFailed, <-outcome, "a stale rendezvous must not report its tables installed")
+	e, state, ok := entryOf(r, pid)
+	require.True(t, ok)
+	require.Equal(t, e2, e)
+	require.Equal(t, pidReady, state)
+}
+
+func TestLRUReleaseOfAnOldEpochSparesTheNewTables(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 2)
+	const a, x, b = 7, 8, 9
+	for _, pid := range []uint32{a, x, b} {
+		k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	}
+	_, err := r.registerNow(a) // epoch 1 of a, ready
+	require.NoError(t, err)
+	busy := reg.hold(x)
+	r.note(x) // the worker is now busy with x
+	<-reg.entered
+	r.note(b) // over capacity: a's epoch-1 tables are queued for release
+
+	transition(t, r, k, owners, proctree.Gen{TGID: a, StartNS: 2})
+	_, err = r.registerNow(a) // epoch 2 of a holds new tables
+	require.NoError(t, err)
+	before := reg.unregCount(a)
+
+	close(busy) // the worker reaches the queued release of epoch 1
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, before, reg.unregCount(a), "an old epoch's LRU release unregistered the new owner's tables")
+}
+
+func TestNonFollowRegistryIsUnchanged(t *testing.T) {
+	fake := newFakeRegistrar()
+	r := newPIDRegistry(fake, 0)
+	t.Cleanup(r.close)
+	n, err := r.registerNow(7)
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.True(t, r.ready(7))
+}

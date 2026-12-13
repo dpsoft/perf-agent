@@ -154,6 +154,9 @@ func (p *Prepared) add(binPath, openPath string) error {
 	return nil
 }
 
+// Binaries is how many distinct binaries the preparation covers.
+func (p *Prepared) Binaries() int { return len(p.paths) }
+
 // Release gives the preparation's lease back. It is idempotent, and a no-op
 // once the preparation was installed (the tracker owns the lease then).
 func (p *Prepared) Release() error {

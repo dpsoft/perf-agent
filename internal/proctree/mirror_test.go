@@ -96,7 +96,7 @@ func TestAddedThenExecThenRemovedInOrder(t *testing.T) {
 	clk.advance(5 * time.Second)
 	m.expire(clk.now())
 	require.Equal(t, []string{"added 7@100", "exec 7@100 rev=1", "removed 7@100"}, rec.log)
-	require.Zero(t, m.counters().Total)
+	require.Zero(t, m.counters().Live)
 }
 
 func TestReconcileRepairsMissedForkAndExit(t *testing.T) {
@@ -117,7 +117,7 @@ func TestReconcileDoesNotRetireWithoutConfirmation(t *testing.T) {
 	m, _, _ := newTestMirror()
 	m.apply(fork(7, 100))
 	m.reconcile(map[Gen]proctreeFollowedVal{}, never)
-	require.Equal(t, 1, m.counters().Total)
+	require.Equal(t, 1, m.counters().Live)
 	require.Zero(t, m.counters().RepairRemoved)
 }
 
@@ -126,7 +126,7 @@ func TestReconcileConfirmErrorRetiresNothing(t *testing.T) {
 	m, _, _ := newTestMirror()
 	m.apply(fork(7, 100))
 	m.reconcile(map[Gen]proctreeFollowedVal{}, func(Gen) (bool, error) { return false, errors.New("lookup failed") })
-	require.Equal(t, 1, m.counters().Total)
+	require.Equal(t, 1, m.counters().Live)
 	require.EqualValues(t, 1, m.counters().ConfirmErrors)
 }
 
@@ -170,7 +170,7 @@ func TestDelayedRemovedForReusedPIDIsIgnored(t *testing.T) {
 	clk.advance(10 * time.Second)
 	m.expire(clk.now())
 	require.Zero(t, rec.count("removed"), "the old tombstone was cancelled; the owner transition handles its state")
-	require.Equal(t, 1, m.counters().Total)
+	require.Equal(t, 1, m.counters().Live)
 }
 
 func TestTombstoneExpiresAfterFiveSeconds(t *testing.T) {
@@ -339,7 +339,7 @@ func TestOlderGenerationIsNeverReselected(t *testing.T) {
 	m.apply(execEv(7, 100, 4))
 	m.apply(exit(7, 100))
 	require.Empty(t, rec.log, "the non-current generation delivers nothing")
-	require.Equal(t, 2, m.counters().Total, "A stays pending until confirmed gone")
+	require.Equal(t, 2, m.counters().Live, "A stays pending until confirmed gone")
 
 	m.reconcile(map[Gen]proctreeFollowedVal{{TGID: 7, StartNS: 200}: {}}, func(g Gen) (bool, error) {
 		return g.StartNS == 100, nil
@@ -347,7 +347,7 @@ func TestOlderGenerationIsNeverReselected(t *testing.T) {
 	clk.advance(5 * time.Second)
 	m.expire(clk.now())
 	require.Equal(t, []string{"removed 7@100"}, rec.log)
-	require.Equal(t, 1, m.counters().Total)
+	require.Equal(t, 1, m.counters().Live)
 }
 
 func filter(log []string, prefix string) []string {
@@ -358,4 +358,41 @@ func filter(log []string, prefix string) []string {
 		}
 	}
 	return out
+}
+
+// Total counts every generation ever admitted; Peak is the largest live
+// population; Live is the population now.
+func TestTotalCountsSequentialLifetimes(t *testing.T) {
+	m, _, _ := newTestMirror()
+	m.apply(fork(7, 100))
+	m.apply(exit(7, 100))
+	m.apply(fork(8, 100))
+	m.apply(exit(8, 100))
+	c := m.counters()
+	require.Equal(t, 2, c.Total)
+	require.Equal(t, 1, c.Peak)
+	require.Zero(t, c.Live)
+}
+
+// A retired generation stays retired after it leaves the bounded history:
+// its delayed fork is stale, so it is never Added (nor Removed) twice.
+func TestRetiredGenerationIsNotResurrectedAfterHistoryWraps(t *testing.T) {
+	m, clk, rec := newTestMirror()
+	a := Gen{TGID: 7, StartNS: 100}
+	m.reconcile(map[Gen]proctreeFollowedVal{a: {}}, never)
+	m.reconcile(map[Gen]proctreeFollowedVal{}, confirmAll())
+	clk.advance(5 * time.Second)
+	m.expire(clk.now())
+	for i := range uint32(retiredHistoryCap + 10) {
+		m.apply(fork(10000+i, 1))
+		m.apply(exit(10000+i, 1))
+	}
+	_, inHistory := m.retiredSet[a]
+	require.False(t, inHistory, "the test must cross the history capacity")
+
+	rec.log = nil
+	m.apply(fork(7, 100)) // the original, delayed fork record of A
+	require.Empty(t, filter(rec.log, "added 7@"))
+	_, member := m.members[a]
+	require.False(t, member)
 }

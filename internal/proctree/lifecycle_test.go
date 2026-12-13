@@ -187,7 +187,6 @@ func gone(pid int) bool {
 	return len(rest) > 0 && rest[0] == 'Z'
 }
 
-
 type proctreeEvent = proctreeProctreeEvent
 
 // drainOverflow reads every record now in proctree_events and returns the

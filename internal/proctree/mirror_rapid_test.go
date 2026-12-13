@@ -158,6 +158,15 @@ func TestMirrorStateMachine(t *testing.T) {
 				clk.advance(time.Duration(rapid.IntRange(0, 7000).Draw(rt, "ms")) * time.Millisecond)
 				m.expire(clk.now())
 			},
+			"wrapHistory": func(rt *rapid.T) {
+				// Retire more unrelated lifetimes than the history holds,
+				// so old generations of the model's TGIDs leave it.
+				for i := range uint32(retiredHistoryCap + 1) {
+					start++
+					m.apply(event{kind: evFork, gen: Gen{TGID: 100 + i, StartNS: start}, creator: 1})
+					m.apply(event{kind: evExit, gen: Gen{TGID: 100 + i, StartNS: start}})
+				}
+			},
 			"freeze": func(rt *rapid.T) {
 				m.freeze()
 				frozen = true

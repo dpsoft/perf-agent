@@ -57,7 +57,7 @@ type OverflowEntry struct {
 }
 
 type mirrorCounters struct {
-	Total, Peak            int
+	Total, Peak, Live      int // generations ever admitted; largest and current live population
 	RepairAdded            uint64
 	RepairRemoved          uint64
 	ExecRepaired           uint64
@@ -140,10 +140,13 @@ func (m *mirror) isCurrent(g Gen) bool {
 	return ok && cur == g
 }
 
-// older reports whether g predates the TGID's current generation.
-func (m *mirror) older(g Gen) bool {
+// seenNotNewer reports whether g is not newer than the TGID's current
+// generation. current is a per-TGID high-water mark that outlives the
+// bounded retired history, so a generation that was current and has since
+// retired stays rejected after the history forgets it.
+func (m *mirror) seenNotNewer(g Gen) bool {
 	cur, ok := m.current[g.TGID]
-	return ok && g.StartNS < cur.StartNS
+	return ok && g.StartNS <= cur.StartNS
 }
 
 func (m *mirror) apply(ev event) {
@@ -179,7 +182,7 @@ func (m *mirror) add(mem Member) bool {
 	if _, ok := m.members[g]; ok {
 		return false
 	}
-	if _, retired := m.retiredSet[g]; retired || m.older(g) {
+	if _, retired := m.retiredSet[g]; retired || m.seenNotNewer(g) {
 		m.c.StaleIgnored++
 		return false
 	}
@@ -194,15 +197,14 @@ func (m *mirror) add(mem Member) bool {
 	stored := mem
 	m.members[g] = &stored
 	m.current[g.TGID] = g
-	m.c.Total = len(m.members)
-	m.c.Peak = max(m.c.Peak, m.c.Total)
+	m.c.Total++
+	m.c.Peak = max(m.c.Peak, len(m.members))
 	m.deliverAdded(stored)
 	return true
 }
 
 func (m *mirror) retire(g Gen) {
 	delete(m.members, g)
-	m.c.Total = len(m.members)
 	m.remember(g)
 	e := m.tombs.PushBack(tombstone{gen: g, at: m.now()})
 	m.tombByGen[g] = e
@@ -351,6 +353,7 @@ func (m *mirror) tombstoneLen() int { return m.tombs.Len() }
 
 func (m *mirror) counters() mirrorCounters {
 	c := m.c
+	c.Live = len(m.members)
 	c.Overflow = slices.Clone(m.c.Overflow)
 	c.Failures = maps.Clone(m.c.Failures)
 	return c

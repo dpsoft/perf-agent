@@ -41,6 +41,7 @@ import (
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/kernelver"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/internal/usdt"
 	pp "github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
@@ -1846,6 +1847,19 @@ func Attach(cfg Config) (c *Consumer, err error) {
 	// Failing the attach instead would turn a degraded profile into no
 	// profile at all.
 	c.unwind = newPIDRegistry(newEhmapsRegistrar(&c.objs), cfg.UnwindPIDCapacity)
+	if cfg.Follow != nil {
+		// Follow mode: one Owners for the GPU's PID-keyed state, shared by the
+		// registry (every entry point) and the follower; the follower is
+		// subscribed here, before the agent's single tracker Run.
+		owners := proctree.NewOwners(cfg.Follow.Current)
+		c.unwind.setOwners(owners, func() { cfg.Follow.CountFailure(proctree.SignalGPUEager) })
+		shims, serr := followedShims(cfg)
+		if serr != nil {
+			err = serr
+			return
+		}
+		cfg.Follow.Subscribe(newGPUFollower(owners, c.unwind, shims))
+	}
 	if cfg.PID != 0 {
 		// Eager, and synchronous: one known process, and the cost is paid
 		// once at startup rather than against a live profiled application.

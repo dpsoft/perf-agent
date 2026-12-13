@@ -63,3 +63,82 @@ func uprobePID(cfg Config) uint32 {
 	}
 	return uint32(cfg.PID)
 }
+
+// gpuFollower keeps the GPU consumer's CFI registry in step with the
+// followed set. A new owner is always adopted first, so the previous owner's
+// tables are released whatever the new image is; only then, if the PID maps
+// the shim, its registration is queued for the registry's worker. The
+// owner's detach (detachGPU) is the registry's detachPID, which drops the
+// entry and releases the tables and the interpreter modules' rows,
+// synchronously under the owner lock.
+type gpuFollower struct {
+	owners   *proctree.Owners
+	registry *pidRegistry
+	mapsShim func(pid uint32) bool
+}
+
+func newGPUFollower(owners *proctree.Owners, registry *pidRegistry, shims []ShimFile) *gpuFollower {
+	return &gpuFollower{owners: owners, registry: registry, mapsShim: func(pid uint32) bool {
+		for _, sf := range shims {
+			if ok, err := procMapsHaveInode("/proc", pid, sf.Dev, sf.Ino); err == nil && ok {
+				return true
+			}
+		}
+		return false
+	}}
+}
+
+func (f *gpuFollower) detach(pid uint32) func() { return func() { f.registry.detachPID(pid) } }
+
+// Added adopts the generation, then registers it if it maps the shim. A
+// generation the kernel no longer has as current is skipped: not a failure.
+func (f *gpuFollower) Added(m proctree.Member) error {
+	_, res, err := f.owners.Adopt(m.Gen, f.detach(m.TGID))
+	if err != nil {
+		return err
+	}
+	if res == proctree.AdoptStale {
+		return nil
+	}
+	if f.mapsShim(m.TGID) {
+		f.registry.note(m.TGID)
+	}
+	return nil
+}
+
+// Exec refreshes the generation, which releases the old image's tables, then
+// registers the new image if it maps the shim.
+func (f *gpuFollower) Exec(m proctree.Member) error {
+	_, ok, err := f.owners.Refresh(m.Gen, f.detach(m.TGID))
+	if err != nil || !ok {
+		return err
+	}
+	if f.mapsShim(m.TGID) {
+		f.registry.note(m.TGID)
+	}
+	return nil
+}
+
+// Removed retires g if it still owns its PID.
+func (f *gpuFollower) Removed(g proctree.Gen) error {
+	cur, e, ok := f.owners.Current(g.TGID)
+	if ok && cur == g {
+		f.owners.Retire(g, e, f.detach(g.TGID))
+	}
+	return nil
+}
+
+func (f *gpuFollower) Signal() proctree.Signal { return proctree.SignalGPUEager }
+
+// followedShims is the shim identities a followed PID may map: the attach
+// targets, with the identity of a bare ShimPath resolved.
+func followedShims(cfg Config) ([]ShimFile, error) {
+	if len(cfg.ShimFiles) > 0 {
+		return cfg.ShimFiles, nil
+	}
+	dev, ino, err := ShimIdentity(cfg.ShimPath)
+	if err != nil {
+		return nil, fmt.Errorf("shim identity %s: %w", cfg.ShimPath, err)
+	}
+	return []ShimFile{{Path: cfg.ShimPath, Dev: dev, Ino: ino}}, nil
+}

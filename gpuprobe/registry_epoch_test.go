@@ -307,3 +307,64 @@ func TestFencedOutcomeReportsAStaleInterpreterEnrolment(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
 }
+
+func followerFor(r *pidRegistry, owners *proctree.Owners, maps func(uint32) bool) *gpuFollower {
+	f := newGPUFollower(owners, r, nil)
+	f.mapsShim = maps
+	return f
+}
+
+// Added adopts first, always, and registers only a PID that maps the shim.
+func TestGPUFollowerAddedRegistersOnlyShimMappers(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	g := proctree.Gen{TGID: 7, StartNS: 1}
+	k.set(g)
+	f := followerFor(r, owners, func(uint32) bool { return false })
+	require.NoError(t, f.Added(proctree.Member{Gen: g}))
+	_, _, owned := owners.Current(7)
+	require.True(t, owned, "Added adopts before deciding anything")
+	time.Sleep(20 * time.Millisecond)
+	reg.mu.Lock()
+	require.Empty(t, reg.installs[7], "a PID that does not map the shim was registered")
+	reg.mu.Unlock()
+
+	g8 := proctree.Gen{TGID: 8, StartNS: 1}
+	k.set(g8)
+	f.mapsShim = func(uint32) bool { return true }
+	require.NoError(t, f.Added(proctree.Member{Gen: g8}))
+	require.Eventually(t, func() bool { return r.ready(8) }, time.Second, 5*time.Millisecond)
+}
+
+// An exec into an image that does not map the shim still releases the old
+// image's tables: the refresh's detach runs whatever the new image is.
+func TestExecIntoANonShimImageDropsOldTables(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	g := proctree.Gen{TGID: 7, StartNS: 1}
+	k.set(g)
+	f := followerFor(r, owners, func(uint32) bool { return true })
+	require.NoError(t, f.Added(proctree.Member{Gen: g}))
+	require.Eventually(t, func() bool { return r.ready(7) }, time.Second, 5*time.Millisecond)
+
+	f.mapsShim = func(uint32) bool { return false }
+	require.NoError(t, f.Exec(proctree.Member{Gen: g, ExecRev: 1}))
+	require.Equal(t, 1, reg.unregCount(7), "the old image's tables were not released")
+	require.False(t, r.ready(7))
+}
+
+func TestGPUFollowerRemovedReleasesAndStaleAddedDoesNothing(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 0)
+	g1, g2 := proctree.Gen{TGID: 7, StartNS: 1}, proctree.Gen{TGID: 7, StartNS: 2}
+	k.set(g2)
+	f := followerFor(r, owners, func(uint32) bool { return true })
+	require.NoError(t, f.Added(proctree.Member{Gen: g1}), "a stale Added is not a failure")
+	_, _, owned := owners.Current(7)
+	require.False(t, owned, "a stale generation was adopted")
+
+	require.NoError(t, f.Added(proctree.Member{Gen: g2}))
+	require.Eventually(t, func() bool { return r.ready(7) }, time.Second, 5*time.Millisecond)
+	require.NoError(t, f.Removed(g2))
+	require.Equal(t, 1, reg.unregCount(7))
+	_, _, owned = owners.Current(7)
+	require.False(t, owned)
+	require.Equal(t, proctree.SignalGPUEager, f.Signal())
+}

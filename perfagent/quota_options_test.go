@@ -78,3 +78,27 @@ func TestNoQuotaReportHasNoGPUWorkersLine(t *testing.T) {
 	a.logFollowReport(0, nil, nil)
 	require.NotContains(t, buf.String(), "gpu_worker")
 }
+
+// mutatingProfiler stands for a profiler whose Close takes long enough for
+// the quota to change meanwhile: a grant, or a death, lands while it joins.
+type mutatingProfiler struct {
+	slowProfiler
+	granted *uint64
+}
+
+func (p *mutatingProfiler) Close() { *p.granted++; p.slowProfiler.Close() }
+
+// The quota report is read after every profiler, the GPU one included, has
+// closed: whatever changed while they shut down is in it.
+func TestFollowReportQuotaIsReadAfterTheProfilersClose(t *testing.T) {
+	ev := &events{}
+	a := followAgent(t, &fakeControl{ev: ev}, ev)
+	granted := uint64(1)
+	a.cpuProfiler = &mutatingProfiler{slowProfiler{name: "cpu", ev: ev}, &granted}
+	a.gpuQuotaReport = func() *gpuquota.Report {
+		return &gpuquota.Report{Mode: "count 4", Target: 4, Granted: granted}
+	}
+	buf := captureLog(t)
+	require.NoError(t, a.Close())
+	require.Contains(t, buf.String(), "follow: gpu_workers: mode=count 4 target=4 live=0 charged=0 granted=2 ")
+}

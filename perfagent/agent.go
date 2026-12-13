@@ -27,6 +27,7 @@ import (
 	"github.com/dpsoft/perf-agent/gpuprobe"
 	"github.com/dpsoft/perf-agent/gpuprofile"
 	"github.com/dpsoft/perf-agent/internal/flamegraph"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/k8slabels"
 	"github.com/dpsoft/perf-agent/internal/nspid"
 	"github.com/dpsoft/perf-agent/internal/perfdata"
@@ -116,6 +117,9 @@ type Agent struct {
 
 	// gpuStop is the GPU profiler's Stop, set when GPU profiling runs.
 	gpuStop func()
+	// gpuQuotaReport is the GPU profiler's final --gpu-max-workers report,
+	// read after it closed; set when GPU profiling runs.
+	gpuQuotaReport func() *gpuquota.Report
 
 	mu      sync.Mutex
 	started bool
@@ -1004,6 +1008,7 @@ func (a *Agent) Start(ctx context.Context) error {
 		}
 		a.gpuProfiler = p
 		a.gpuStop = p.Stop
+		a.gpuQuotaReport = p.FinalQuota
 		log.Printf("GPU profiler enabled (PID: %s, shim: %s)", a.pidLogStr(hostPID), a.config.GPUShimPath)
 	}
 
@@ -1385,13 +1390,8 @@ func (a *Agent) cleanup() {
 	a.logDebuginfodStats()
 	a.logGPUStats()
 	var gpuNotFollowed uint64
-	var gpuWorkers []string
 	if a.gpuProfiler != nil {
-		st := a.gpuProfiler.Stats()
-		gpuNotFollowed = st.NotFollowed
-		if st.Quota != nil {
-			gpuWorkers = st.Quota.Lines()
-		}
+		gpuNotFollowed = a.gpuProfiler.Stats().NotFollowed
 	}
 	reportProfs := []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler}
 	if a.cpuProfiler != nil {
@@ -1419,6 +1419,15 @@ func (a *Agent) cleanup() {
 		a.pmuMonitor = nil
 	}
 	// The profilers have joined their workers: the report is final.
+	// The quota report is read only now: the GPU profiler's Close stopped
+	// the grant and enroll endpoints and the death watcher, so it includes
+	// every decision and death up to the end.
+	var gpuWorkers []string
+	if a.gpuQuotaReport != nil {
+		if q := a.gpuQuotaReport(); q != nil {
+			gpuWorkers = q.Lines()
+		}
+	}
 	a.logFollowReport(gpuNotFollowed, gpuWorkers, reportProfs)
 	// The tracker last among the capture objects: every profiler above
 	// loaded its followed map.

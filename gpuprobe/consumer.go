@@ -3469,6 +3469,17 @@ func (c *Consumer) Flush() {
 // under the same lock. Reading the map while another goroutine closes the map
 // fd does not crash — the lookup just fails — so the symptom would have been a
 // silent KernelDropped == 0, which is precisely the silent loss §6.1 forbids.
+// FinalQuota is the --gpu-max-workers report taken by Close once the grant
+// and enroll endpoints and the death watcher had stopped, so nothing in it
+// can be older than a decision made during shutdown. Nil without a quota or
+// before Close.
+func (c *Consumer) FinalQuota() *gpuquota.Report {
+	if c == nil {
+		return nil
+	}
+	return c.qs.final()
+}
+
 func (c *Consumer) Stats() Stats {
 	c.mu.Lock()
 	defer c.mu.Unlock()

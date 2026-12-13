@@ -43,6 +43,10 @@ type quotaState struct {
 	healthT time.Duration
 
 	watchErrors atomic.Uint64
+
+	// finalReport is taken by close once nothing can change the ledger any
+	// more; nil before then.
+	finalReport atomic.Pointer[gpuquota.Report]
 }
 
 // startQuota prepares quota mode for cfg, in the order that makes the cap
@@ -206,7 +210,9 @@ func (q *quotaState) report() gpuquota.Report {
 	return q.ledger.Snapshot(time.Now(), q.healthT)
 }
 
-// close stops both endpoints and the watcher. Safe on a partly built state.
+// close stops both endpoints and the watcher, then takes the final report:
+// after them, no grant, enrolment or death can change the ledger. Safe on a
+// partly built state, and idempotent.
 func (q *quotaState) close() error {
 	if q == nil {
 		return nil
@@ -221,5 +227,17 @@ func (q *quotaState) close() error {
 	if q.watch != nil {
 		errs = append(errs, q.watch.Close())
 	}
+	if q.ledger != nil && q.finalReport.Load() == nil {
+		r := q.report()
+		q.finalReport.Store(&r)
+	}
 	return errors.Join(errs...)
+}
+
+// final is the report taken at close, nil before close.
+func (q *quotaState) final() *gpuquota.Report {
+	if q == nil {
+		return nil
+	}
+	return q.finalReport.Load()
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/gpu/execlog"
 	"github.com/dpsoft/perf-agent/gpuprobe"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
@@ -496,6 +497,12 @@ func (p *Profiler) Stop() { p.stop() }
 // quiet GPU from a lossy capture.
 func (p *Profiler) Stats() gpuprobe.Stats {
 	return p.consumer.Stats()
+}
+
+// FinalQuota is the consumer's --gpu-max-workers report, taken when Close
+// stopped its endpoints. Nil without a quota or before Close.
+func (p *Profiler) FinalQuota() *gpuquota.Report {
+	return p.consumer.FinalQuota()
 }
 
 // stop cancels the run loop once and waits for the final drain.

@@ -344,3 +344,26 @@ func TestBootstrapDescriptorExhaustionInMapsFails(t *testing.T) {
 	_, err := startTestQuota(t, quotaCfg(t, f, 16))
 	require.ErrorIs(t, err, unix.EMFILE)
 }
+
+// Close stops both endpoints and the watcher first and only then takes the
+// final report, so nothing can change it afterwards.
+func TestQuotaFinalReportIsTakenAfterTheSourcesStop(t *testing.T) {
+	withQuotaSeams(t, func(uint32) (bool, error) { return false, nil }, nil)
+	q, err := startTestQuota(t, quotaCfg(t, &followAll{}, 16))
+	require.NoError(t, err)
+	require.Nil(t, q.final(), "a final report before close")
+	q.start()
+	grantAddr, _ := shimAddrs(t)
+	c := startGrantClient(t, "ask", grantAddr)
+	require.Equal(t, "G", c.reply(t))
+	require.NoError(t, q.close())
+	f := q.final()
+	require.NotNil(t, f)
+	assert.EqualValues(t, 1, f.Granted)
+	// The worker dies after close: nothing is watching, and the final
+	// report does not move.
+	c.stop()
+	time.Sleep(200 * time.Millisecond)
+	assert.EqualValues(t, 0, q.final().ReleasedDead)
+	assert.Equal(t, 1, q.final().Charged)
+}

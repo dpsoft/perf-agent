@@ -1,7 +1,9 @@
 package gpuquota
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -143,6 +145,21 @@ type record struct {
 	validExecs  uint64
 	lastValid   time.Time
 	zeroTime    uint64 // executions whose start or end timestamp was zero
+
+	// health is the producer's own cumulative report (gpu_health_v1), the
+	// largest value seen per counter; enableFailedAt is when it first
+	// reported an enable failure.
+	health         HealthCounters
+	enableFailedAt time.Time
+}
+
+// HealthCounters is a granted worker's cumulative CUPTI health, as the
+// producer reports it.
+type HealthCounters struct {
+	EnableFailed uint64
+	Enabled      uint64
+	Execs        uint64
+	ZeroTime     uint64
 }
 
 // permitted: this agent granted the lifetime, or it is an unknown that has
@@ -446,6 +463,26 @@ func (l *Ledger) validExecAt(k Key, now time.Time) {
 	}
 }
 
+// Health records the producer's cumulative health report for k. Counters
+// only grow, so an older snapshot arriving late never lowers them.
+func (l *Ledger) Health(k Key, h HealthCounters) { l.healthAt(k, h, time.Now()) }
+
+func (l *Ledger) healthAt(k Key, h HealthCounters, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, ok := l.recs[k]
+	if !ok || r.pending {
+		return
+	}
+	if h.EnableFailed > 0 && r.health.EnableFailed == 0 {
+		r.enableFailedAt = now
+	}
+	r.health.EnableFailed = max(r.health.EnableFailed, h.EnableFailed)
+	r.health.Enabled = max(r.health.Enabled, h.Enabled)
+	r.health.Execs = max(r.health.Execs, h.Execs)
+	r.health.ZeroTime = max(r.health.ZeroTime, h.ZeroTime)
+}
+
 // ZeroTimeExec records an execution attributed to k whose start or end
 // timestamp was zero: produced, but not usable as timing.
 func (l *Ledger) ZeroTimeExec(k Key) {
@@ -510,7 +547,8 @@ func (l *Ledger) Snapshot(now time.Time, healthT time.Duration) Report {
 	r.Target = l.limit.Target(l.live)
 	r.Overshoot = max(0, l.nCharged-r.Target)
 	r.Exhausted = l.nCharged >= r.Target
-	for _, rec := range l.recs {
+	var listed []LifetimeHealth
+	for k, rec := range l.recs {
 		if rec.pending {
 			continue
 		}
@@ -520,15 +558,68 @@ func (l *Ledger) Snapshot(now time.Time, healthT time.Duration) Report {
 		if !rec.permitted() {
 			continue
 		}
-		switch {
-		case rec.validExecs > 0:
-		case rec.launches > 0 && now.Sub(rec.firstLaunch) >= healthT:
+		h := rec.healthAt(now, healthT)
+		switch h {
+		case healthUnhealthy:
 			r.Unhealthy++
-		default:
+		case healthNotConfirmed:
 			r.NotConfirmed++
 		}
+		if h != healthConfirmed || rec.health.EnableFailed > 0 {
+			listed = append(listed, rec.view(k, h, now))
+		}
 	}
+	slices.SortFunc(listed, func(a, b LifetimeHealth) int {
+		return cmp.Or(cmp.Compare(a.TGID, b.TGID), cmp.Compare(a.StartNS, b.StartNS))
+	})
+	if len(listed) > lifetimesMax {
+		r.LifetimesMore = len(listed) - lifetimesMax
+		listed = listed[:lifetimesMax]
+	}
+	r.Lifetimes = listed
 	return r
+}
+
+// lifetimesMax caps the per-worker lines in the report.
+const lifetimesMax = 64
+
+const (
+	healthConfirmed    = "confirmed"
+	healthNotConfirmed = "not_confirmed"
+	healthUnhealthy    = "unhealthy"
+)
+
+// healthAt: confirmed once a valid execution was attributed; unhealthy when
+// launches were seen, or the producer reported an enable failure, and no
+// valid execution followed within healthT; not confirmed otherwise.
+func (r *record) healthAt(now time.Time, healthT time.Duration) string {
+	switch {
+	case r.validExecs > 0:
+		return healthConfirmed
+	case r.launches > 0 && now.Sub(r.firstLaunch) >= healthT:
+		return healthUnhealthy
+	case r.health.EnableFailed > 0 && now.Sub(r.enableFailedAt) >= healthT:
+		return healthUnhealthy
+	}
+	return healthNotConfirmed
+}
+
+func (r *record) view(k Key, health string, now time.Time) LifetimeHealth {
+	age := time.Duration(-1)
+	if r.validExecs > 0 {
+		age = now.Sub(r.lastValid)
+	}
+	return LifetimeHealth{
+		TGID:         k.TGID,
+		StartNS:      k.StartNS,
+		State:        r.state.String(),
+		Health:       health,
+		EnableFailed: r.health.EnableFailed,
+		Enabled:      r.health.Enabled,
+		Execs:        r.health.Execs,
+		ZeroTime:     max(r.health.ZeroTime, r.zeroTime),
+		LastValidAge: age,
+	}
 }
 
 // state, records and charged are test views.

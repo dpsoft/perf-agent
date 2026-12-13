@@ -70,6 +70,7 @@ func TestGoSizesMatchTheCStructs(t *testing.T) {
 		{"gpu_kernel_name_v1", SizeKernelName},
 		{"gpu_stall_reason_map_v1", SizeStallReason},
 		{"gpu_sampling_window_v1", SizeSamplingWindow},
+		{"gpu_health_v1", SizeHealth},
 	} {
 		assert.Equalf(t, cSizeAssert(t, src, tc.structName), tc.goSize,
 			"struct %s: the C size and the Go Size* constant disagree. A decoder "+
@@ -138,6 +139,7 @@ func TestBPFRecordSizesMatchTheGoSizes(t *testing.T) {
 		{"REC_STALL_MAP", SizeStallReason},
 		{"REC_SAMPLING_WINDOW", SizeSamplingWindow},
 		{"REC_CONFIG", SizeConfig},
+		{"REC_HEALTH", SizeHealth},
 	} {
 		assert.Equalf(t, cDefine(t, src, tc.def), tc.goSize,
 			"%s in %s disagrees with the Go decoder's stride", tc.def, bpfSource)

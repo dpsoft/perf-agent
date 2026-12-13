@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/proctree"
 )
@@ -183,4 +184,49 @@ func TestZeroTimeExecsCountedPerLifetimeFromBatches(t *testing.T) {
 	assert.EqualValues(t, 1, launches, "one launch batch")
 	assert.EqualValues(t, 1, valid)
 	assert.EqualValues(t, 1, zero)
+}
+
+func healthBatch(pid uint32, h gpuabi.Health) []byte {
+	buf := make([]byte, batchHdrSize+gpuabi.SizeHealth)
+	putU32(buf[0:], kindHealth)
+	putU32(buf[4:], 1)
+	putU32(buf[16:], pid)
+	putU64(buf[24:], uint64(gpuabi.SizeHealth))
+	putU32(buf[32:], ^uint32(0))
+	rec := buf[batchHdrSize:]
+	putU64(rec[0:], h.EnableFailed)
+	putU64(rec[8:], h.Enabled)
+	putU64(rec[16:], h.Execs)
+	putU64(rec[24:], h.ZeroTimeExecs)
+	return buf
+}
+
+func TestKindHealthBelowKindMax(t *testing.T) {
+	require.Less(t, kindHealth, kindMax)
+	require.Equal(t, uint64(kindHealth), cookieFor("gpu_health_v1"))
+}
+
+func TestHealthBatchDecodes(t *testing.T) {
+	b, err := decodeBatch(healthBatch(5, gpuabi.Health{EnableFailed: 1, Enabled: 2, Execs: 3, ZeroTimeExecs: 4}))
+	require.NoError(t, err)
+	require.Equal(t, []gpuabi.Health{{EnableFailed: 1, Enabled: 2, Execs: 3, ZeroTimeExecs: 4}}, b.Healths)
+}
+
+func TestNoQuotaHealthCountedNotLedgered(t *testing.T) {
+	c, _ := quotaConsumer(t, nil)
+	apply(t, c, healthBatch(790, gpuabi.Health{EnableFailed: 1}))
+	assert.EqualValues(t, 1, c.Stats().HealthRecords)
+}
+
+func TestQuotaHealthReachesTheLedger(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	k := gpuquota.Key{TGID: 791, StartNS: 1}
+	require.Equal(t, gpuquota.StepReserved, ledger.Begin(k).Kind)
+	require.Equal(t, byte('G'), ledger.Attach(k, true).Reply)
+	c, _ := quotaConsumer(t, ledger)
+	apply(t, c, healthBatch(791, gpuabi.Health{EnableFailed: 1, Enabled: 0, Execs: 0}))
+	r := ledger.Snapshot(time.Now(), time.Minute)
+	require.Len(t, r.Lifetimes, 1)
+	assert.EqualValues(t, 1, r.Lifetimes[0].EnableFailed)
+	assert.EqualValues(t, 1, c.Stats().HealthRecords)
 }

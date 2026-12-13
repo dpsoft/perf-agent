@@ -2,6 +2,7 @@ package gpuquota
 
 import (
 	"fmt"
+	"time"
 )
 
 // Report is the ledger at one moment.
@@ -35,6 +36,51 @@ type Report struct {
 	UnwatchedCharged int
 	Unhealthy        int
 	NotConfirmed     int
+
+	// Lifetimes are the granted and adopted lifetimes that are not
+	// confirmed healthy or reported an enable failure, ordered by pid, at
+	// most 64; LifetimesMore counts the rest.
+	Lifetimes     []LifetimeHealth
+	LifetimesMore int
+}
+
+// LifetimeHealth is one worker's line in the report.
+type LifetimeHealth struct {
+	TGID    uint32
+	StartNS uint64
+	State   string
+	Health  string // confirmed, not_confirmed or unhealthy
+	// The producer's cumulative counters; ZeroTime also counts zero-time
+	// executions the collector decoded itself.
+	EnableFailed, Enabled, Execs, ZeroTime uint64
+	// LastValidAge is how long ago the last valid execution was attributed,
+	// negative when none was.
+	LastValidAge time.Duration
+}
+
+// Line is the worker's report line.
+func (w LifetimeHealth) Line() string {
+	age := "n/a"
+	if w.LastValidAge >= 0 {
+		age = w.LastValidAge.Round(time.Millisecond).String()
+	}
+	return fmt.Sprintf("gpu_worker: pid=%d start_ns=%d state=%s health=%s enable_failed=%d enabled=%d "+
+		"execs=%d zero_time=%d last_valid_age=%s",
+		w.TGID, w.StartNS, w.State, w.Health, w.EnableFailed, w.Enabled, w.Execs, w.ZeroTime, age)
+}
+
+// Lines is the aggregate line, then one line per listed worker, then how
+// many more were left out.
+func (r Report) Lines() []string {
+	out := make([]string, 0, 2+len(r.Lifetimes))
+	out = append(out, r.Line())
+	for _, w := range r.Lifetimes {
+		out = append(out, w.Line())
+	}
+	if r.LifetimesMore > 0 {
+		out = append(out, fmt.Sprintf("gpu_worker: +%d more", r.LifetimesMore))
+	}
+	return out
 }
 
 // Line is the report's one-line form, under the follow report.

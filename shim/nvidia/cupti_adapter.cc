@@ -17,6 +17,7 @@
 #include "cubinqueue.h"
 #include "drain.h"
 #include "enroll.h"
+#include "health.h"
 #include "kernelnames.h"
 #include "nvperfpin.h"
 #include "pcdrain.h"
@@ -83,6 +84,7 @@ PERFAGENT_USDT_EMITTER(gpu_sampling_window_v1, 24);
 // Producer-side loss of every class, including the two PC-sampling omissions
 // CUPTI documents and cannot recover.
 PERFAGENT_USDT_EMITTER(gpu_dropped_v1, 16);
+PERFAGENT_USDT_EMITTER(gpu_health_v1, 32);
 
 namespace {
 
@@ -826,6 +828,39 @@ std::atomic<uint64_t> g_ctx_enabled{0};         // sampling enabled and configur
 std::atomic<uint64_t> g_ctx_enable_failed{0};   // MUST be 0 on a healthy run
 std::atomic<uint64_t> g_ctx_destroyed{0};       // CONTEXT_DESTROY_STARTING
 std::atomic<uint64_t> g_ctx_disable_failed{0};  // MUST be 0 on a healthy run
+
+// Worker health for --gpu-max-workers (gpu_health_v1). g_health_on is set
+// once in InitializeInjection, before the timer starts, and only for a worker
+// granted in grant mode: every other worker does no health work at all, not
+// even these counts. The counters are cumulative; see core/health.h for when a
+// snapshot goes out.
+bool g_health_on = false;
+std::atomic<uint64_t> g_health_execs{0};
+std::atomic<uint64_t> g_health_zero_time{0};
+std::mutex g_health_mu;
+perfagent::HealthGate g_health_gate;     // under g_health_mu
+long g_health_checked_ms = 0;            // under g_health_mu
+unsigned long g_health_seq = 0;          // under g_health_mu
+
+// Sends the health snapshot if the gate says so. Checked at most once a
+// second unless forced (init and the final flush).
+void health_check(bool force) {
+    if (!g_health_on) return;
+    const long now_ms = (long)(mono_ns() / 1000000ull);
+    std::lock_guard<std::mutex> lk(g_health_mu);
+    if (!force && now_ms - g_health_checked_ms < 1000) return;
+    g_health_checked_ms = now_ms;
+    const perfagent::HealthCounters c{
+        g_ctx_enable_failed.load(std::memory_order_relaxed),
+        g_ctx_enabled.load(std::memory_order_relaxed),
+        g_health_execs.load(std::memory_order_relaxed),
+        g_health_zero_time.load(std::memory_order_relaxed),
+    };
+    if (!g_health_gate.should_emit(gpu_health_v1_enabled(), c, now_ms)) return;
+    gpu_health_v1 r{c.enable_failed, c.enabled, c.execs, c.zero_time_execs};
+    gpu_health_v1_emit(&r, 1, g_health_seq++);
+    g_health_gate.delivered(c, now_ms);
+}
 std::atomic<uint64_t> g_pc_records{0};          // (PC, stall) pairs put on the wire
 std::atomic<uint64_t> g_pc_pcs{0};              // distinct PCs seen
 std::atomic<uint64_t> g_pc_getdata_calls{0};
@@ -1959,6 +1994,10 @@ void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_recor
 
 void handle_kernel(const CUpti_ActivityKernel12 *k) {
     g_activity_records.fetch_add(1, std::memory_order_relaxed);
+    if (g_health_on) {
+        g_health_execs.fetch_add(1, std::memory_order_relaxed);
+        if (k->start == 0 || k->end == 0) g_health_zero_time.fetch_add(1, std::memory_order_relaxed);
+    }
     note_device(k->deviceId);
     // A CUDA graph launch fires ONE runtime callback for the whole graph, so
     // gpu_launch_v1 gets one record where N kernels ran. The activity records
@@ -2473,6 +2512,7 @@ void on_timer_tick() {
     // same value, and read only by a counter that must stay 0.
     g_timer_tid.store(current_tid(), std::memory_order_relaxed);
     if (!g_tick_plan || g_tick_plan->drain_due(mono_ns())) on_tick();
+    health_check(false);
 }
 
 // The documented CUPTI shutdown hook. Without it the records still sitting in
@@ -2513,6 +2553,8 @@ void at_exit_handler() {
     // an offer to an absent listener refuses immediately -- so this cannot
     // turn process exit into a multi-second wait.
     if (g_cubins) g_cubins->drain(perfagent::cubin_offer_to_consumer, g_cubin_timeout_ms);
+    // The last health snapshot, with the final flush's executions counted.
+    health_check(true);
     report("exit");
 }
 
@@ -2851,6 +2893,12 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
 
     // Seed the fit before any activity record can be converted.
     resample_clock();
+
+    // A granted worker reports its health from here on, starting now, so a
+    // worker that never launches a kernel still reports. The gate keeps it
+    // pending until the collector's probe is attached.
+    g_health_on = grant_mode;
+    health_check(true);
 
     const unsigned drain_ms = env_uint("PERFAGENT_GPU_DRAIN_MS", 100);
     // ONE timer, serving ONE job: the activity drain. Two timer threads was

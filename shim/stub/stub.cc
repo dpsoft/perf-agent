@@ -8,6 +8,7 @@
 #include "cubinqueue.h"
 #include "drain.h"
 #include "enroll.h"
+#include "health.h"
 #include "kernelnames.h"
 #include "pctier.h"
 #include "sampler.h"
@@ -63,6 +64,7 @@ PERFAGENT_USDT_EMITTER(gpu_pc_sample_batch_v1, 40);
 PERFAGENT_USDT_EMITTER(gpu_stall_reason_map_v1, 136);
 PERFAGENT_USDT_EMITTER(gpu_config_v1, 24);
 PERFAGENT_USDT_EMITTER(gpu_dropped_v1, 16);
+PERFAGENT_USDT_EMITTER(gpu_health_v1, 32);
 // Tier A's disclosure. With PERFAGENT_GPU_PC_SAMPLING=serialized,
 // PERFAGENT_STUB_SAMPLING_WINDOWS=<n> synthesizes n KERNEL_SERIALIZED bursts
 // bracketing the executions this stub emits, so the consumer's window ->
@@ -197,6 +199,35 @@ static unsigned stub_capture_modules(perfagent::CubinQueue &q) {
     return n;
 }
 
+// Worker health, as the CUPTI adapter reports it, for --gpu-max-workers
+// tests: only a stub granted in grant mode reports, and
+// PERFAGENT_STUB_HEALTH_ENABLE_FAILED sets the enable-failure count it
+// reports, so a test can show a failing worker that never launches.
+namespace {
+bool g_stub_health_on = false;
+uint64_t g_stub_health_checks = 0;
+uint64_t g_stub_enable_failed = 0;
+uint64_t g_stub_execs = 0;
+uint64_t g_stub_zero_time = 0;
+long g_stub_health_checked_ms = 0;
+unsigned long g_stub_health_seq = 0;
+perfagent::HealthGate g_stub_health_gate;
+
+void stub_health_check(bool force) {
+    if (!g_stub_health_on) return;
+    const long now_ms = (long)(mono_ns() / 1000000ULL);
+    if (!force && now_ms - g_stub_health_checked_ms < 1000) return;
+    g_stub_health_checked_ms = now_ms;
+    g_stub_health_checks++;
+    const perfagent::HealthCounters c{g_stub_enable_failed, g_stub_enable_failed ? 0u : 1u,
+                                      g_stub_execs, g_stub_zero_time};
+    if (!g_stub_health_gate.should_emit(gpu_health_v1_enabled(), c, now_ms)) return;
+    gpu_health_v1 r{c.enable_failed, c.enabled, c.execs, c.zero_time_execs};
+    gpu_health_v1_emit(&r, 1, g_stub_health_seq++);
+    g_stub_health_gate.delivered(c, now_ms);
+}
+}  // namespace
+
 // Default visibility: this is the one symbol libperfagent-gpu-stub.so must
 // export. Everything else in core/ and this file stays hidden (the Makefile
 // builds with -fvisibility=hidden) so the shim does not leak symbols into
@@ -277,6 +308,14 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
     perfagent::EnrollResult enrolled =
         grant_mode ? perfagent::enroll_with_consumer_until(socket_deadline)
                    : perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
+
+    if (grant_mode) {
+        g_stub_health_on = true;
+        if (const char *ef = getenv("PERFAGENT_STUB_HEALTH_ENABLE_FAILED")) {
+            g_stub_enable_failed = strtoull(ef, nullptr, 10);
+        }
+        stub_health_check(true);
+    }
 
     perfagent::Batch<gpu_launch_v1, 32> lb(gpu_launch_v1_emit, gpu_launch_v1_enabled);
     perfagent::Batch<gpu_exec_v1, 32> eb(gpu_exec_v1_emit, gpu_exec_v1_enabled);
@@ -444,6 +483,11 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
         if (!first_exec_ns) first_exec_ns = e.start_ns;
         last_exec_ns = e.end_ns;
         eb.add(e);
+        if (g_stub_health_on) {
+            g_stub_execs++;
+            if (e.start_ns == 0 || e.end_ns == 0) g_stub_zero_time++;
+            stub_health_check(false);
+        }
 
         if (period_us) std::this_thread::sleep_for(std::chrono::microseconds(period_us));
     }
@@ -573,15 +617,17 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
     // needed and did not have: 0 then non-zero means the semaphore had not
     // armed when the rendezvous ran, which is why gating on it lost the CUDA
     // path entirely.
+    stub_health_check(true);
     fprintf(stderr, "stub: launches=%u observed=%llu sampled=%llu period=%u seed=0x%016llx "
                     "launch_dropped=%llu exec_dropped=%llu enroll=%s "
-                    "sem_at_enroll=%u sem_at_exit=%u enroll_addr=@%s\n",
+                    "sem_at_enroll=%u sem_at_exit=%u enroll_addr=@%s health_checks=%llu\n",
             launches, (unsigned long long)sampler.observed(),
             (unsigned long long)sampler.sampled(), sampler.period(),
             (unsigned long long)sampler.seed(),
             (unsigned long long)lb.dropped(), (unsigned long long)eb.dropped(),
             perfagent::enroll_result_name(enrolled),
-            sem_at_enroll, gpu_launch_sampled_v1_semaphore_count(), enroll_name);
+            sem_at_enroll, gpu_launch_sampled_v1_semaphore_count(), enroll_name,
+            (unsigned long long)g_stub_health_checks);
     // Always, not only on the runs that sampled. "off" has to be readable in
     // the output of a run that was off -- a line that appears only on the
     // interesting runs is a line nobody checks on the boring ones, and the
@@ -629,13 +675,16 @@ extern "C" void perfagent_stub_linger(unsigned linger_ms) {
     for (;;) {
         const uint64_t now = mono_ns();
         if (now >= deadline) return;
-        const int left = (int)((deadline - now) / 1000000ULL) + 1;
+        int left = (int)((deadline - now) / 1000000ULL) + 1;
+        // A granted stub keeps reporting its health while it lingers.
+        if (g_stub_health_on && left > 1000) left = 1000;
         const int rc = poll(&p, 1, left);
         if (rc < 0) {
             if (errno == EINTR) continue;
             return;
         }
-        if (rc == 0) return;                      // deadline
+        stub_health_check(false);
+        if (rc == 0) continue;                    // re-check the deadline
         char buf[256];
         const ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
         if (got <= 0) return;                     // EOF, or a broken stdin

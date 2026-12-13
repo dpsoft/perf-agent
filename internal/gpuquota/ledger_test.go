@@ -643,3 +643,68 @@ func TestZeroTimeExecsCountedPerLifetime(t *testing.T) {
 		t.Fatal("a key with no record has counters")
 	}
 }
+
+func TestHealthCountersKeptPerLifetimeWithoutBatches(t *testing.T) {
+	l := New(Limit{Count: 4}, 16)
+	grant(t, l, key(1))
+	l.Health(key(1), HealthCounters{EnableFailed: 1})
+	r := l.Snapshot(time.Now(), 30*time.Second)
+	if len(r.Lifetimes) != 1 {
+		t.Fatalf("lifetimes = %+v", r.Lifetimes)
+	}
+	w := r.Lifetimes[0]
+	if w.TGID != 1 || w.StartNS != 1000 || w.EnableFailed != 1 || w.State != "granted" || w.Health != "not_confirmed" || w.LastValidAge >= 0 {
+		t.Fatalf("lifetime %+v", w)
+	}
+	// Counters only grow: an older snapshot never lowers them.
+	l.Health(key(1), HealthCounters{EnableFailed: 0, Execs: 5})
+	if w := l.Snapshot(time.Now(), 30*time.Second).Lifetimes[0]; w.EnableFailed != 1 || w.Execs != 5 {
+		t.Fatalf("after an older snapshot: %+v", w)
+	}
+}
+
+func TestHealthEnableFailedIsUnhealthyAfterT(t *testing.T) {
+	l := New(Limit{Count: 4}, 16)
+	grant(t, l, key(1))
+	t0 := time.Now()
+	l.healthAt(key(1), HealthCounters{EnableFailed: 1}, t0)
+	if r := l.Snapshot(t0.Add(10*time.Second), 30*time.Second); r.Unhealthy != 0 {
+		t.Fatalf("unhealthy before T: %d", r.Unhealthy)
+	}
+	r := l.Snapshot(t0.Add(31*time.Second), 30*time.Second)
+	if r.Unhealthy != 1 || r.Lifetimes[0].Health != "unhealthy" {
+		t.Fatalf("after T: unhealthy=%d %+v", r.Unhealthy, r.Lifetimes)
+	}
+	// One valid execution confirms it, and it drops off the list only if it
+	// also has no enable failures; here it stays listed for the failure.
+	l.ValidExec(key(1))
+	r = l.Snapshot(t0.Add(40*time.Second), 30*time.Second)
+	if r.Unhealthy != 0 || len(r.Lifetimes) != 1 || r.Lifetimes[0].Health != "confirmed" {
+		t.Fatalf("after a valid exec: %+v", r.Lifetimes)
+	}
+}
+
+func TestHealthListCappedAt64(t *testing.T) {
+	l := New(Limit{Count: 100}, 200)
+	for i := uint32(1); i <= 66; i++ {
+		grant(t, l, key(i))
+	}
+	r := l.Snapshot(time.Now(), 30*time.Second)
+	if len(r.Lifetimes) != 64 || r.LifetimesMore != 2 {
+		t.Fatalf("listed %d, more %d", len(r.Lifetimes), r.LifetimesMore)
+	}
+	lines := r.Lines()
+	if lines[0] != r.Line() {
+		t.Fatalf("first line %q", lines[0])
+	}
+	if got := lines[len(lines)-1]; got != "gpu_worker: +2 more" {
+		t.Fatalf("last line %q", got)
+	}
+	if len(lines) != 1+64+1 {
+		t.Fatalf("%d lines", len(lines))
+	}
+	want := "gpu_worker: pid=1 start_ns=1000 state=granted health=not_confirmed enable_failed=0 enabled=0 execs=0 zero_time=0 last_valid_age=n/a"
+	if lines[1] != want {
+		t.Fatalf("detail line\n got %s\nwant %s", lines[1], want)
+	}
+}

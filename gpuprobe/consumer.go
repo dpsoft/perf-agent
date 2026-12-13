@@ -65,6 +65,9 @@ const (
 	// could define would be a counter that could not go non-zero, which is
 	// the failure mode this project has hit twelve times.
 	kindDropped = 10
+	// kindHealth is gpu_health_v1, one granted worker's cumulative CUPTI
+	// health. Its probe is attached only in quota mode.
+	kindHealth = 11
 
 	// kindMax mirrors KIND_MAX in bpf/gpu_usdt.bpf.c: the number of slots in
 	// the BPF-side `dropped` and `stacks_missing` arrays.
@@ -283,6 +286,8 @@ func cookieFor(probeName string) uint64 {
 		return kindConfig
 	case "gpu_dropped_v1":
 		return kindDropped
+	case "gpu_health_v1":
+		return kindHealth
 	}
 	return 0
 }
@@ -300,6 +305,10 @@ type Config struct {
 	// followed set only; the rendezvous and cubin listeners serve followed
 	// PIDs; CFI ownership is fenced by owner epochs.
 	Follow FollowSource
+
+	// Quota, with Follow, turns on --gpu-max-workers: a grant endpoint,
+	// GPU CFI only for granted or adopted lifetimes, and worker health.
+	Quota *QuotaConfig
 
 	// ShimFiles is the set of shim inodes to attach to. When non-empty it
 	// supersedes ShimPath.
@@ -534,6 +543,9 @@ type Stats struct {
 	// QuotaKeyMisses counts batches in quota mode whose process had no
 	// followed lifetime to account them to; they get no GPU CFI.
 	QuotaKeyMisses uint64
+	// HealthRecords counts gpu_health_v1 records decoded (quota mode only
+	// attaches their probe).
+	HealthRecords uint64
 	// SequenceGaps counts batch-sequence positions that never arrived, per
 	// (kind, pid) stream. Producer threads take sequence numbers before they
 	// emit, so batches arrive out of order; a position is counted only once a
@@ -1770,6 +1782,12 @@ func Attach(cfg Config) (c *Consumer, err error) {
 		if cookie == 0 || p.Provider != usdtProvider {
 			continue
 		}
+		// Worker health is quota bookkeeping: without a quota its probe is
+		// not attached, its semaphore stays zero and no producer does any
+		// health work.
+		if cookie == kindHealth && cfg.Quota == nil {
+			continue
+		}
 		if !p.HasSemaphore {
 			return nil, fmt.Errorf("probe %s has no semaphore; the shim cannot tell when to emit", p.Name)
 		}
@@ -2005,7 +2023,8 @@ type batch struct {
 	// refusal, issue #94 - and the three Tier B loss classes are counted in
 	// Stats.DropsUnconsumed until the task that turns each into an
 	// operator-visible number lands. Nothing here is silent either way.
-	Drops []gpuabi.Dropped
+	Drops   []gpuabi.Dropped
+	Healths []gpuabi.Health
 }
 
 func decodeBatch(b []byte) (batch, error) {
@@ -2155,6 +2174,18 @@ func decodeBatch(b []byte) (batch, error) {
 				return batch{}, err
 			}
 			out.Drops = append(out.Drops, rec)
+		}
+	case kindHealth:
+		if count > len(payload)/gpuabi.SizeHealth {
+			return batch{}, gpuabi.ErrShortRecord
+		}
+		out.Healths = make([]gpuabi.Health, 0, count)
+		for i := 0; i < count; i++ {
+			rec, err := gpuabi.DecodeHealth(payload[i*gpuabi.SizeHealth:])
+			if err != nil {
+				return batch{}, err
+			}
+			out.Healths = append(out.Healths, rec)
 		}
 	}
 	return out, nil
@@ -2454,6 +2485,14 @@ func (c *Consumer) applyBatch(b batch) {
 		for _, d := range b.Drops {
 			c.stats.Records++
 			c.noteDropLocked(b.PID, d)
+		}
+	case kindHealth:
+		for _, h := range b.Healths {
+			c.stats.Records++
+			c.stats.HealthRecords++
+			if c.quota != nil {
+				c.quota.healthLocked(b.PID, h)
+			}
 		}
 	default:
 		// A kind neither side of the wire defines: carried, not normalized,

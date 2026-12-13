@@ -1,6 +1,9 @@
 package gpuprobe
 
 import (
+	"time"
+
+	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
 )
 
@@ -36,4 +39,29 @@ func (q *quotaHooks) observeLocked(st *Stats, b batch) bool {
 		}
 	}
 	return q.ledger.CFIAllowed(k)
+}
+
+// healthLocked hands a producer's health report to the ledger. Caller holds
+// the consumer's mu.
+func (q *quotaHooks) healthLocked(pid uint32, h gpuabi.Health) {
+	k, ok := q.keyOf(pid)
+	if !ok {
+		return
+	}
+	q.ledger.Health(k, gpuquota.HealthCounters{
+		EnableFailed: h.EnableFailed,
+		Enabled:      h.Enabled,
+		Execs:        h.Execs,
+		ZeroTime:     h.ZeroTimeExecs,
+	})
+}
+
+// QuotaConfig turns on --gpu-max-workers for a follow-mode consumer.
+type QuotaConfig struct {
+	Limit gpuquota.Limit
+	// Ledger caps the records the ledger holds (1..65536).
+	Ledger int
+	// HealthTimeout is T: a granted worker with launches or an enable
+	// failure and no valid execution within T is reported unhealthy.
+	HealthTimeout time.Duration
 }

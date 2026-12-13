@@ -23,6 +23,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "unwind_common.h"
+#include "followed.h"
 
 // Note: unwind_common.h declares cfi_miss_events ringbuf and cfi_miss_ratelimit
 // LRU map for Option A2 (lazy CFI compile, --unwind auto). Off-CPU is always
@@ -39,6 +40,11 @@
 // PID filter below is skipped — the walker emits a sample for every
 // non-kernel task's off-CPU interval.
 const volatile bool system_wide = false;
+
+// Follow mode (--follow-children): admit a sample iff its TGID is in the
+// shared `followed` map, which userspace replaces with the tracker's map.
+// When false the existing PID check below is unchanged.
+const volatile bool follow_mode = false;
 
 // Set by userspace at load time (cfg.KernelStacks). When false, kernel
 // stack capture is fully bypassed — zero per-sample cost. When true, the
@@ -125,7 +131,9 @@ static __always_inline void handle_switch_out(void *ctx, struct task_struct *pre
     if (BPF_CORE_READ(prev, flags) & PF_KTHREAD) return;
 
     // PID filter (skipped in system-wide mode).
-    if (!system_wide) {
+    if (follow_mode) {
+        if (!followed_has_task(prev)) return;
+    } else if (!system_wide) {
         if (!bpf_map_lookup_elem(&pids, &tgid)) return;
     }
 

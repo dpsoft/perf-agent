@@ -25,17 +25,18 @@ import (
 )
 
 var (
-	flagProfile       = flag.Bool("profile", false, "Enable CPU profiling with stack traces")
-	flagOffCpu        = flag.Bool("offcpu", false, "Enable off-CPU profiling with stack traces")
-	flagPMU           = flag.Bool("pmu", false, "Enable PMU hardware counters (cycles, instructions, cache misses)")
-	flagPID           = flag.Int("pid", 0, "Target process ID to monitor")
-	flagAll           = flag.Bool("a", false, "System-wide profiling (all processes)")
-	flagPerPID        = flag.Bool("per-pid", false, "Show per-PID breakdown (only with -a --pmu)")
-	flagDuration      = flag.Duration("duration", 10*time.Second, "Collection duration")
-	flagSampleRate    = flag.Int("sample-rate", 99, "CPU profiling sample rate in Hz")
-	flagProfileOutput = flag.String("profile-output", "", "Output path for CPU profile (default: auto-generated)")
-	flagOffcpuOutput  = flag.String("offcpu-output", "", "Output path for off-CPU profile (default: auto-generated)")
-	flagGPU           = flag.Bool("gpu", false,
+	flagProfile        = flag.Bool("profile", false, "Enable CPU profiling with stack traces")
+	flagOffCpu         = flag.Bool("offcpu", false, "Enable off-CPU profiling with stack traces")
+	flagPMU            = flag.Bool("pmu", false, "Enable PMU hardware counters (cycles, instructions, cache misses)")
+	flagPID            = flag.Int("pid", 0, "Target process ID to monitor")
+	flagAll            = flag.Bool("a", false, "System-wide profiling (all processes)")
+	flagFollowChildren = flag.Bool("follow-children", false, "Also profile every descendant of --pid, including processes it starts during the capture")
+	flagPerPID         = flag.Bool("per-pid", false, "Show per-PID breakdown (only with -a --pmu)")
+	flagDuration       = flag.Duration("duration", 10*time.Second, "Collection duration")
+	flagSampleRate     = flag.Int("sample-rate", 99, "CPU profiling sample rate in Hz")
+	flagProfileOutput  = flag.String("profile-output", "", "Output path for CPU profile (default: auto-generated)")
+	flagOffcpuOutput   = flag.String("offcpu-output", "", "Output path for off-CPU profile (default: auto-generated)")
+	flagGPU            = flag.Bool("gpu", false,
 		"Enable GPU profiling alongside --profile/--offcpu. The target must ALREADY have loaded "+
 			"the CUPTI adapter through CUDA_INJECTION64_PATH: injection happens during cuInit and "+
 			"cannot be added to a live process, so set that variable before starting the workload "+
@@ -343,6 +344,10 @@ func buildOptions() []perfagent.Option {
 		opts = append(opts, perfagent.WithPID(*flagPID))
 	} else {
 		log.Fatal("Either --pid or -a/--all is required")
+	}
+	// Passed whatever the target, so -a with it is refused, not ignored.
+	if *flagFollowChildren {
+		opts = append(opts, perfagent.WithFollowChildren())
 	}
 
 	// Validate mutually exclusive

@@ -31,8 +31,10 @@ import (
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/gpu/execlog"
 	"github.com/dpsoft/perf-agent/gpuprobe"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 )
 
 // Config is what the agent supplies. The pipeline's many capacity dials are
@@ -53,6 +55,11 @@ type Config struct {
 	// rendezvous, and without its tables installed before the link exists
 	// its first stacks are walked without them.
 	PID int
+
+	// Follow, when non-nil, profiles PID and every descendant it starts
+	// (--follow-children): the consumer admits the followed set and fences
+	// its CFI registrations by owner epoch. Nil keeps today's behaviour.
+	Follow *proctree.Tracker
 
 	// Symbolizer resolves the instruction pointers of a sampled launch's
 	// captured stack. The agent passes its own, so the GPU stacks resolve
@@ -186,6 +193,13 @@ func New(cfg Config) (*Profiler, error) {
 	if cfg.PID != 0 {
 		eager = []int{cfg.PID}
 	}
+	var follow gpuprobe.FollowSource
+	if cfg.Follow != nil {
+		// Assigned only when set: a nil *Tracker in the interface would not
+		// be a nil interface, and would switch the consumer to follow mode.
+		follow = cfg.Follow
+		eager = followedShimMappers(cfg.ShimPath, cfg.Follow)
+	}
 
 	if cfg.PerExecutionSamples && cfg.ExecutionsPath != "" {
 		return nil, errors.New("gpuprofile: an executions log describes an aggregated profile; it cannot be combined with per-execution samples")
@@ -210,6 +224,7 @@ func New(cfg Config) (*Profiler, error) {
 		ShimPath:                  cfg.ShimPath,
 		PID:                       cfg.PID,
 		EagerPIDs:                 eager,
+		Follow:                    follow,
 		Backend:                   gpu.BackendCUPTI,
 		Sink:                      timeline,
 		Symbolizer:                cfg.Symbolizer,
@@ -512,4 +527,35 @@ func (p *Profiler) SetCapture(c pprof.CaptureWindow) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.builders.SetCapture(c)
+}
+
+// followedShimMappers is the eager set in follow mode: the processes already
+// mapping the shim that the tracker follows. Each is registered under its
+// owner before the uprobe link exists, as the single attached PID is outside
+// follow mode.
+func followedShimMappers(shimPath string, follow *proctree.Tracker) []int {
+	mappers, err := gpuprobe.ProcessesMappingShim(shimPath)
+	if err != nil {
+		return nil
+	}
+	members := map[uint32]bool{}
+	for _, m := range follow.Members() {
+		members[m.TGID] = true
+	}
+	var eager []int
+	for _, p := range mappers {
+		if members[uint32(p)] { //nolint:gosec // a PID from /proc
+			eager = append(eager, p)
+		}
+	}
+	return eager
+}
+
+// UnwindTableStats reports the GPU unwind-table tracker's poisoned commits
+// and leaked leases.
+func (p *Profiler) UnwindTableStats() ehmaps.TrackerStats {
+	if p == nil || p.consumer == nil {
+		return ehmaps.TrackerStats{}
+	}
+	return p.consumer.UnwindTableStats()
 }

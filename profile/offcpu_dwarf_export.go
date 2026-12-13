@@ -24,7 +24,10 @@ type OffCPUDwarf struct {
 // cfg.KernelStacks). When false, kernel-stack capture is fully bypassed
 // at sample time; the CollectKernel bit on each pid_config entry is a
 // no-op. When true, kernel stacks are captured for matched samples.
-func LoadOffCPUDwarf(systemWide, kernelStacks bool) (*OffCPUDwarf, error) {
+// followed, when non-nil, is follow mode: follow_mode is set and the
+// program admits the tracker's followed set through this map, which
+// replaces the object's own.
+func LoadOffCPUDwarf(systemWide, kernelStacks bool, followed *ebpf.Map) (*OffCPUDwarf, error) {
 	caps := cap.GetProc()
 	if err := caps.SetFlag(cap.Effective, true,
 		cap.SYS_ADMIN, cap.BPF, cap.PERFMON, cap.SYS_PTRACE, cap.CHECKPOINT_RESTORE); err != nil {
@@ -45,11 +48,20 @@ func LoadOffCPUDwarf(systemWide, kernelStacks bool) (*OffCPUDwarf, error) {
 		if err := spec.Variables["kernel_stacks_enabled"].Set(kernelStacks); err != nil {
 			return nil, fmt.Errorf("set kernel_stacks_enabled: %w", err)
 		}
+		if followed != nil {
+			if err := spec.Variables["follow_mode"].Set(true); err != nil {
+				return nil, fmt.Errorf("set follow_mode: %w", err)
+			}
+		}
 		return spec, nil
 	}
 	p := &OffCPUDwarf{}
 	if err := loadWithInterpGate("offcpu_dwarf", newSpec, func(spec *ebpf.CollectionSpec) error {
-		return spec.LoadAndAssign(&p.objs, nil)
+		var opts *ebpf.CollectionOptions
+		if followed != nil {
+			opts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": followed}}
+		}
+		return spec.LoadAndAssign(&p.objs, opts)
 	}); err != nil {
 		return nil, fmt.Errorf("load and assign: %w", err)
 	}

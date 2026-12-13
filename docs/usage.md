@@ -38,6 +38,68 @@ capture enrols each Python process the first time it samples it, so that
 process's first samples are native-only and the rest carry Python frames.
 Processes that are never sampled are never stopped.
 
+## Following child processes
+
+`--follow-children` profiles `--pid` and every process descended from it,
+including those it starts during the capture. Use it for applications that
+run their work in worker processes:
+
+```bash
+# A gunicorn master and its workers, including workers it restarts
+./perf-agent --profile --offcpu --pid "$(pgrep -o gunicorn)" --follow-children --duration 60s
+
+# A torchrun launcher and the training processes it starts, CPU and GPU
+./perf-agent --profile --gpu --gpu-shim /path/to/libperfagent-gpu-nvidia.so \
+    --pid "$(pgrep -o torchrun)" --follow-children --duration 60s
+```
+
+It works with `--profile`, `--offcpu`, `--pmu` and `--gpu`, and produces the
+same single profile per kind as `--pid`, with samples from every followed
+process. It cannot be combined with `-a`. It needs Linux 6.2 or newer
+(validated on 6.6 and 7.3) and the host PID namespace: in Kubernetes the pod
+needs `hostPID: true`.
+
+**Which processes are followed.**
+
+- A process found when the capture starts is followed if its parent chain
+  reaches `--pid`.
+- A process created during the capture is followed if the process that
+  created it is followed. This is the creator, which differs from the parent
+  only for `CLONE_PARENT`.
+- Two consequences of that mix: a `CLONE_PARENT` child that already existed
+  is missed, and so is a child whose parent exited, and was reparented, before
+  the start-up scan reached it.
+- Processes that are not descendants are not followed: siblings, and daemons
+  started by systemd or the kubelet.
+- Up to 1024 processes are followed at a time. Processes past that are not
+  profiled and are named in the report as overflow.
+
+**The report.** At the end of the run perf-agent logs `follow:` lines. They
+give the processes followed (in total and at peak), overflow, the start-up
+scan, events lost and repaired, failures per kind (unwind tables, interpreter
+frames, GPU registration, labels) and GPU processes seen but not followed.
+
+**Limits.**
+
+- A PID reused by an unrelated process during the capture is told apart by
+  its start time, so the new process is not profiled as if it were followed.
+  Samples are still keyed by the numeric PID, so two followed lifetimes of one
+  PID merge in the profile. `pid_reused` counts the reuse seen, as a lower
+  bound.
+- A process that exits during the capture keeps its address-space mappings
+  until the profiles are written, so the native frames it recorded resolve.
+  Its unwind tables are released 5 s after the exit (sooner when more than
+  4096 exited processes are waiting, counted as `evicted early`); samples it
+  took before then are already unwound.
+- Python function names are read from the live process. In CPU profiles they
+  are read when the profile is written, so the Python frames of a process
+  that exited before the end of the capture show as `python:0x...` addresses,
+  as they do for an exited `--pid` target today.
+- With the DWARF unwinder (the default), `--profile` and `--offcpu` each build
+  their own unwind tables and watch mappings for every followed process, so
+  together they pay that cost twice.
+- Debuginfo prefetch covers the `--pid` process only.
+
 ## GPU
 
 CUDA kernels land under the code that queued them, joined on CUPTI's
@@ -472,6 +534,7 @@ for concurrent writers with separate lock directories.
 | `--pmu` | Enable PMU hardware counters | `false` |
 | `--pid <PID>` | Target process ID | - |
 | `-a, --all` | System-wide (all processes) | `false` |
+| `--follow-children` | Also profile every descendant of `--pid`, including processes it starts during the capture; see [Following child processes](#following-child-processes) | `false` |
 | `--per-pid` | Per-PID breakdown (only with `-a --pmu`) | `false` |
 | `--duration` | Collection duration | `10s` |
 | `--gpu-stack-memo` | Symbolized GPU launch stacks to remember for 2 s; `-1` disables | `4096` |

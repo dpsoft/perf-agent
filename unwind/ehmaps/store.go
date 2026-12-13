@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -11,8 +12,18 @@ import (
 	"github.com/dpsoft/perf-agent/unwind/ehcompile"
 )
 
-// RefcountTable tracks which (tableID, PID) pairs currently reference a
-// CFI table. A table stays in the BPF maps until the last PID releases it.
+// Holder is one reference to a CFI table. A PID holds through PIDHolder,
+// which is idempotent per PID as it always was; independent preparations of
+// one PID hold through leases (TableStore.NewLease), so releasing one never
+// evicts a table another still uses. PID holders are below 2^32 and leases
+// count up from 2^32, so the two never collide.
+type Holder uint64
+
+// PIDHolder is pid's legacy holder.
+func PIDHolder(pid uint32) Holder { return Holder(pid) }
+
+// RefcountTable tracks which holders currently reference a CFI table. A
+// table stays in the BPF maps until its last holder releases it.
 // Zero-value is not usable; construct via NewRefcountTable.
 //
 // Operations are safe for concurrent use. Acquire and Release return the
@@ -20,45 +31,44 @@ import (
 // evict the actual BPF-side table.
 type RefcountTable struct {
 	mu   sync.Mutex
-	byID map[uint64]map[uint32]struct{} // tableID → set of PIDs
+	byID map[uint64]map[Holder]struct{} // tableID → set of holders
 }
 
 // NewRefcountTable creates an empty RefcountTable.
 func NewRefcountTable() *RefcountTable {
-	return &RefcountTable{byID: map[uint64]map[uint32]struct{}{}}
+	return &RefcountTable{byID: map[uint64]map[Holder]struct{}{}}
 }
 
-// Acquire records that `pid` now references `tableID`. Idempotent — a
-// repeat acquire for the same (tid, pid) does NOT double-count. Returns
-// the resulting refcount (number of distinct PIDs holding this tableID).
-func (r *RefcountTable) Acquire(tableID uint64, pid uint32) int {
+// Acquire records that h now references tableID. Idempotent per holder: a
+// repeat acquire for the same (tableID, h) does not double-count. Returns
+// the number of distinct holders of tableID.
+func (r *RefcountTable) Acquire(tableID uint64, h Holder) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	pids, ok := r.byID[tableID]
+	hs, ok := r.byID[tableID]
 	if !ok {
-		pids = map[uint32]struct{}{}
-		r.byID[tableID] = pids
+		hs = map[Holder]struct{}{}
+		r.byID[tableID] = hs
 	}
-	pids[pid] = struct{}{}
-	return len(pids)
+	hs[h] = struct{}{}
+	return len(hs)
 }
 
-// Release records that `pid` no longer references `tableID`. Returns the
-// resulting refcount. Releasing an untracked (tid, pid) is a no-op
-// (returns 0).
-func (r *RefcountTable) Release(tableID uint64, pid uint32) int {
+// Release records that h no longer references tableID and returns the
+// resulting refcount. Releasing an untracked pair is a no-op (returns 0).
+func (r *RefcountTable) Release(tableID uint64, h Holder) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	pids, ok := r.byID[tableID]
+	hs, ok := r.byID[tableID]
 	if !ok {
 		return 0
 	}
-	delete(pids, pid)
-	if len(pids) == 0 {
+	delete(hs, h)
+	if len(hs) == 0 {
 		delete(r.byID, tableID)
 		return 0
 	}
-	return len(pids)
+	return len(hs)
 }
 
 // TableStore owns the BPF-side cfi_* outer maps and composes refcount
@@ -69,6 +79,8 @@ type TableStore struct {
 	CFILengths *ebpf.Map
 
 	rc *RefcountTable
+
+	nextLease atomic.Uint64 // leases count from 2^32
 
 	// The refcount says who HOLDS a table. It does not say the table is in
 	// the BPF maps yet, and those are different facts.
@@ -121,6 +133,16 @@ func NewTableStore(cfi, cfiLen *ebpf.Map) *TableStore {
 	return s
 }
 
+// afterReleaseDecision is a test seam: it runs once a release has decided
+// it held the last reference, before the eviction.
+var afterReleaseDecision = func() {}
+
+// NewLease returns a fresh holder, distinct from every PID holder and from
+// every other lease.
+func (s *TableStore) NewLease() Holder {
+	return Holder(1<<32 + s.nextLease.Add(1))
+}
+
 // beginInstall claims the right to compile and populate tableID, waiting out
 // any install already in flight for it. Returns false when the table is
 // already in the maps and the caller has nothing to do.
@@ -129,9 +151,14 @@ func NewTableStore(cfi, cfiLen *ebpf.Map) *TableStore {
 // (once per distinct binary) and the waiters re-check their own key, so the
 // spurious wakeups cost a map lookup and the store keeps no per-table state
 // it would have to garbage-collect.
-func (s *TableStore) beginInstall(tableID uint64) bool {
+func (s *TableStore) beginInstall(tableID uint64, h Holder) bool {
 	s.instMu.Lock()
 	defer s.instMu.Unlock()
+	// The reference is taken under instMu, the lock a final release holds
+	// from its "last holder" decision through the eviction. So this holder
+	// either counts before that decision, and there is no eviction, or
+	// arrives after it, finds the table no longer installed, and compiles.
+	s.rc.Acquire(tableID, h)
 	for {
 		if _, ok := s.installed[tableID]; ok {
 			return false
@@ -193,6 +220,11 @@ func (s *TableStore) SetOnCompile(fn func(path, buildID string, ehFrameBytes int
 // mapped binary, sidecar / mount-namespace cases) and the caller routed
 // I/O through /proc/<pid>/map_files.
 func (s *TableStore) AcquireBinary(binPath, openPath string, pid uint32) (tableID uint64, compiled bool, err error) {
+	return s.AcquireBinaryAs(binPath, openPath, PIDHolder(pid))
+}
+
+// AcquireBinaryAs is AcquireBinary on behalf of holder h.
+func (s *TableStore) AcquireBinaryAs(binPath, openPath string, h Holder) (tableID uint64, compiled bool, err error) {
 	if openPath == "" {
 		openPath = binPath
 	}
@@ -201,12 +233,11 @@ func (s *TableStore) AcquireBinary(binPath, openPath string, pid uint32) (tableI
 		return 0, false, fmt.Errorf("build-id %s: %w", binPath, err)
 	}
 	tableID = TableIDForBuildID(buildID)
-	s.rc.Acquire(tableID, pid)
 	// NOT `if rc > 1 { return }`: the refcount rises before the first holder
 	// has written anything, so that test returned "installed" for a table
 	// that was still being compiled. See the instMu/installed comment on
 	// TableStore. beginInstall waits for the install in flight instead.
-	if !s.beginInstall(tableID) {
+	if !s.beginInstall(tableID, h) {
 		return tableID, false, nil // already in the maps, and finished
 	}
 	// `claimed`, not the named result. Every failure path below returns
@@ -231,7 +262,7 @@ func (s *TableStore) AcquireBinary(binPath, openPath string, pid uint32) (tableI
 	entries, ehFrameBytes, err := ehcompile.Compile(openPath)
 	compileDur := time.Since(t0)
 	if err != nil {
-		s.rc.Release(tableID, pid)
+		s.rc.Release(tableID, h)
 		return 0, false, fmt.Errorf("ehcompile %s: %w", binPath, err)
 	}
 	if s.onCompile != nil {
@@ -241,7 +272,7 @@ func (s *TableStore) AcquireBinary(binPath, openPath string, pid uint32) (tableI
 		TableID: tableID, Entries: entries,
 		OuterMap: s.CFIRules, LengthMap: s.CFILengths,
 	}); err != nil {
-		s.rc.Release(tableID, pid)
+		s.rc.Release(tableID, h)
 		return 0, false, fmt.Errorf("populate cfi: %w", err)
 	}
 	installOK = true
@@ -252,9 +283,20 @@ func (s *TableStore) AcquireBinary(binPath, openPath string, pid uint32) (tableI
 // hits zero, evicts the inner maps (best-effort — eviction errors are
 // returned but the refcount is still decremented).
 func (s *TableStore) ReleaseBinary(tableID uint64, pid uint32) error {
-	if rc := s.rc.Release(tableID, pid); rc > 0 {
+	return s.ReleaseBinaryAs(tableID, PIDHolder(pid))
+}
+
+// ReleaseBinaryAs is ReleaseBinary for holder h.
+func (s *TableStore) ReleaseBinaryAs(tableID uint64, h Holder) error {
+	// instMu from the decision through the eviction: an acquirer takes its
+	// reference under the same lock (beginInstall), so none can slip in
+	// between "this was the last holder" and the deletes.
+	s.instMu.Lock()
+	if rc := s.rc.Release(tableID, h); rc > 0 {
+		s.instMu.Unlock()
 		return nil
 	}
+	afterReleaseDecision()
 	// instMu is held across BOTH the forget and the deletes, not just the
 	// forget. Dropping it in between leaves a window in which the rows are
 	// still in the maps and `installed` no longer says so - harmless - and,
@@ -262,7 +304,6 @@ func (s *TableStore) ReleaseBinary(tableID uint64, pid uint32) error {
 	// told "installed" for rows that are about to be deleted. Holding it
 	// makes eviction atomic with respect to beginInstall: an acquirer either
 	// sees the table before the eviction starts, or compiles it again.
-	s.instMu.Lock()
 	defer func() {
 		s.instMu.Unlock()
 		s.instCond.Broadcast()

@@ -2,6 +2,7 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
+#include "followed.h"
 
 //#include "perf.h"
 
@@ -38,6 +39,11 @@ struct {
 
 // System-wide mode: when true, profile all processes; when false, use PID filter
 const volatile bool system_wide = false;
+
+// Follow mode (--follow-children): admit a sample iff its TGID is in the
+// shared `followed` map, which userspace replaces with the tracker's map.
+// When false the existing PID check below is unchanged.
+const volatile bool follow_mode = false;
 
 // Set by userspace at load time (cfg.KernelStacks). When false, kernel
 // stack capture is fully bypassed — zero per-sample cost. When true, the
@@ -85,7 +91,10 @@ int profile(struct bpf_perf_event_data *ctx) {
     // In system-wide mode, collect from all processes
     // In targeted mode, check if config exists for this pid
     struct pid_config *config = NULL;
-    if (!system_wide) {
+    if (follow_mode) {
+        if (!followed_has_task(task))
+            return 0;
+    } else if (!system_wide) {
         config = bpf_map_lookup_elem(&pids, &tgid);
         if (config == NULL) {
             char kernel_fmt[] = "config is null for pid %d\n";
@@ -104,10 +113,18 @@ int profile(struct bpf_perf_event_data *ctx) {
     // In system-wide mode, always collect user stacks (default behavior)
     // In targeted mode, use config settings
     bool collect_kernel = false;
-    if (kernel_stacks_enabled) {
-        collect_kernel = system_wide ? true : (config && config->collect_kernel);
+    bool collect_user;
+    if (follow_mode) {
+        // No pid_config exists for a followed process: use the values the
+        // root's pid_config carries in --pid mode.
+        collect_user = true;
+        collect_kernel = kernel_stacks_enabled;
+    } else {
+        if (kernel_stacks_enabled) {
+            collect_kernel = system_wide ? true : (config && config->collect_kernel);
+        }
+        collect_user = system_wide ? true : (config && config->collect_user);
     }
-    bool collect_user = system_wide ? true : (config && config->collect_user);
 
     if (collect_kernel) {
         key.kern_stack = bpf_get_stackid(ctx, &stackmap, KERN_STACKID_FLAGS);

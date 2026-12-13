@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `--follow-children` (library: `perfagent.WithFollowChildren()`) profiles
+  `--pid` and every process descended from it, including processes started
+  during the capture, such as gunicorn workers or torchrun training
+  processes. It works with `--profile`, `--offcpu`, `--pmu` and `--gpu`, needs
+  the host PID namespace, and reports at the end of the run which processes
+  were followed and what was missed. Linux 6.2 or newer; validated on 6.6
+  and 7.3.
 - `cmd/flamegraph` reads profiles through a profile model: `-facts NODE` prints
   one node's path facts as JSON, `-list-nodes N` lists the widest nodes, and
   `-diff BASE` writes a comparison page and its JSON. `-execlog` and

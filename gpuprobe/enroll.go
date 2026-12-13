@@ -365,7 +365,8 @@ type enrollListener struct {
 	// pid mirrors Config.PID: non-zero means this consumer's uprobes are
 	// filtered to one process, so an enrollment from any other PID is
 	// refused. The socket name is not PID-scoped and cannot be.
-	pid uint32
+	pid    uint32
+	serves admission // who this listener serves; see admissionFor
 	// dev and ino identify the shim image a peer must have mapped. Read once
 	// at construction: the file the uprobes are attached to cannot change
 	// identity underneath a live link.
@@ -424,6 +425,7 @@ func buildEnrollListener(cfg Config, reg *pidRegistry) (*enrollListener, error) 
 		addr:       addr,
 		reg:        reg,
 		pid:        uint32(cfg.PID),
+		serves:     admissionFor(cfg),
 		dev:        dev,
 		ino:        ino,
 		procRoot:   "/proc",
@@ -494,8 +496,8 @@ func (l *enrollListener) handle(conn *net.UnixConn) {
 	}
 	// Two independent reasons to refuse, both of which mean "this is not a
 	// process whose stacks this consumer walks".
-	if l.pid != 0 && pid != l.pid {
-		l.refuse(conn, fmt.Sprintf("pid %d (uid %d) is not the attached pid %d", pid, uid, l.pid))
+	if !l.serves.accept(pid) {
+		l.refuse(conn, l.serves.why(pid, uid))
 		return
 	}
 	mapped, err := procMapsHaveInode(l.procRoot, pid, l.dev, l.ino)

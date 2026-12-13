@@ -15,6 +15,7 @@ import (
 
 	"github.com/dpsoft/perf-agent/internal/bpfstack"
 	"github.com/dpsoft/perf-agent/internal/perfdata"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
@@ -104,6 +105,10 @@ type session struct {
 	missCounters missCounters
 
 	perfData *perfdata.Writer // optional, nil when --perf-data-output not set
+
+	// Follow mode (--follow-children); nil otherwise.
+	follow   *proctree.Tracker
+	follower *sessionFollower
 }
 
 // attachStats records the (pidCount, binaryCount) returned by the
@@ -131,7 +136,14 @@ type attachStats struct {
 // On error, every resource newSession allocated is closed. Caller's
 // BPF-handle `objs` is NOT closed on error — caller remains responsible
 // for it, so its defer-close pattern still works.
-func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []string, logPrefix string, hooks *Hooks, mode Mode, labels map[string]string, perfData *perfdata.Writer, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer) (*session, error) {
+//
+// follow, when non-nil, is follow mode: nothing is attached up front (the
+// tracker's replayed Added covers the root and its existing descendants),
+// per-PID CFI is built and installed by a sessionFollower under owner
+// epochs, the mmap path is fenced by the same owners, interpreter
+// enrolment is lazy and fenced, and every lifecycle detach goes through
+// newPIDDetach.
+func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []string, logPrefix string, hooks *Hooks, mode Mode, labels map[string]string, perfData *perfdata.Writer, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, follow *proctree.Tracker) (*session, error) {
 	store := ehmaps.NewTableStore(
 		objs.CFIRulesMap(), objs.CFILengthsMap(),
 	)
@@ -150,6 +162,9 @@ func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []
 	// All paths are best-effort; failures fall through to FP-only mode.
 	var stats attachStats
 	switch {
+	case follow != nil:
+		// Nothing up front: the tracker's replayed Added builds CFI for the
+		// root and every existing descendant, under their owner epochs.
 	case mode == ModeLazy && systemWide:
 		nPIDs, nTables, err := ehmaps.ScanAndEnroll(tracker)
 		if err != nil {
@@ -212,6 +227,10 @@ func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []
 		// every process here at startup: see lazyInterp for why, and #194 for
 		// the measurement that made it affordable at all.
 		switch {
+		case follow != nil && interpSet != nil:
+			// Follow mode enrols lazily, on a PID's first sample, behind
+			// its owner fence; wired below once the owners exist.
+			interpLazy = newLazyInterp(interpSet, logf)
 		case systemWide && interpSet != nil:
 			interpLazy = newLazyInterp(interpSet, logf)
 		case !systemWide && pid > 0:
@@ -220,7 +239,10 @@ func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []
 	}
 
 	var watcher mmapEventSourceCloser
-	if systemWide {
+	if systemWide || follow != nil {
+		// Follow mode watches the whole host, and the tracker's owner fence
+		// drops every event of a PID this session does not own. One watcher
+		// per session: Events is one channel consumed by one Run.
 		cpuInts := make([]int, 0, len(cpus))
 		for _, c := range cpus {
 			cpuInts = append(cpuInts, int(c))
@@ -284,6 +306,33 @@ func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []
 		samples:          map[sampleKey]uint64{},
 		attachStats:      stats,
 		perfData:         perfData,
+		follow:           follow,
+	}
+
+	if follow != nil {
+		owners := proctree.NewOwners(follow.Current)
+		logf := func(format string, args ...any) {
+			log.Printf("%s: "+format, append([]any{logPrefix}, args...)...)
+		}
+		detach := newPIDDetach(tracker, interpSet, interpLazy, resolver, logf)
+		sess.follower = newSessionFollower(owners, trackerCFI{t: tracker},
+			func(pid uint32) { resolver.Warm(pid) }, detach, follow.CountFailure)
+		sess.follower.retire = newPIDRetire(tracker, interpSet, interpLazy, logf)
+		tracker.SetExternalLifecycle(ownerFence{owners: owners})
+		if interpLazy != nil {
+			interpLazy.setAdmit(func(pid uint32) bool { return ownerFence{owners: owners}.Admit(pid) })
+			interpLazy.setFence(func(pid uint32) (interp.Fence, proctree.Epoch, bool) {
+				_, e, ok := owners.Current(pid)
+				if !ok {
+					return nil, 0, false
+				}
+				return func(publish func() error) (bool, error) { return owners.Fenced(pid, e, publish) }, e, true
+			})
+			interpLazy.setFenced(owners.Fenced)
+			interpLazy.setFailure(func() { follow.CountFailure(proctree.SignalInterp) })
+		}
+		follow.Subscribe(sess.follower)
+		return sess, nil
 	}
 
 	// Issue #56, and this is the path it was reported on. The unwinder already
@@ -319,6 +368,15 @@ func (s *session) runTracker() {
 		}()
 
 		observer := func(ev ehmaps.MmapEventRecord) {
+			if s.follow != nil {
+				// Only invalidate, never populate: publication for a PID
+				// belongs to its owner. Exits are the owner's too.
+				if ev.Kind == ehmaps.MmapEvent {
+					s.resolver.InvalidateAddrCached(ev.PID, ev.Addr)
+					s.interpLazy.observe(ev)
+				}
+				return
+			}
 			switch ev.Kind {
 			case ehmaps.MmapEvent:
 				s.resolver.InvalidateAddr(ev.PID, ev.Addr)
@@ -483,6 +541,9 @@ func (s *session) collect(w io.Writer, sampleType pprof.SampleType, sampleRate i
 			Stack:       frames,
 			Value:       val,
 		}
+		if s.follow != nil {
+			sample.Labels = s.follow.SampleLabels(key.pid)
+		}
 		builders.AddSample(&sample)
 	}
 	symbolize.LogSymbolizationCost(s.symbolizer, "dwarfagent")
@@ -516,6 +577,12 @@ func (s *session) close() error {
 	case <-s.stop:
 	default:
 		close(s.stop)
+	}
+	// Follow mode: every later callback becomes a no-op, and the CFI worker
+	// is joined, releasing what it holds, before anything it writes into is
+	// closed below.
+	if s.follower != nil {
+		s.follower.stop()
 	}
 	s.readerWG.Wait()
 	s.drainerWG.Wait()
@@ -582,3 +649,12 @@ func hashPCs(pcs []uint64) uint64 {
 
 // SetCapture supplies metadata for the next collection; call before Collect.
 func (s *session) SetCapture(c pprof.CaptureWindow) { s.capture = &c }
+
+// UnwindTableStats reports the unwind-table tracker's poisoned commits and
+// leaked leases.
+func (s *session) UnwindTableStats() ehmaps.TrackerStats {
+	if s == nil || s.tracker == nil {
+		return ehmaps.TrackerStats{}
+	}
+	return s.tracker.Stats()
+}

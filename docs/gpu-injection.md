@@ -206,6 +206,42 @@ Capabilities are the same set as a launched run; no `privileged`, no
 the pids it is attaching to, which is a genuine privilege increase over the
 sidecar and should be stated in a pod spec rather than absorbed quietly.
 
+## Multi-worker applications
+
+A training or serving job usually runs one process per GPU worker, started by
+a launcher (`torchrun`, a DataLoader pool, a serving supervisor). Each worker
+inherits `CUDA_INJECTION64_PATH`, so each loads its own instance of the shim.
+`--follow-children` profiles the launcher and every descendant it starts with
+one profiler: the uprobes are attached once per shim file for every process,
+and the BPF program keeps only batches from processes in the followed set.
+Batches from other processes that map the same shim file are refused before
+any of their data is read, and counted (`NotFollowed`).
+
+What that costs, per worker:
+
+- **Memory for module capture.** A worker retains the cubins it loads until
+  the consumer takes them: a queue of up to 512 modules or 64 MiB, plus a
+  pending list with the same bounds for modules loaded within one settle
+  tick. In the worst case a worker briefly holds both, about 128 MiB.
+- **Every worker pays the attached path.** The shim's per-launch work (the
+  kernel-name hash, the intern table and the batch mutexes) is skipped only
+  while no consumer is attached, and the probe semaphore is per shim file,
+  not per process. While the profiler is attached, every process that maps
+  the same shim file takes that path, followed or not; the refusal happens
+  in the kernel, after the shim has done its work. The same holds for the
+  fast exit in the kernel-activity path and for module capture, which starts
+  once the consumer has enrolled or the semaphore is armed.
+- **One CFI registration per worker.** Each followed worker that maps the shim
+  gets its own unwind tables, built off the drain path and installed under
+  its owner. An exec replaces them; an exit releases them.
+- **An ownership check per batch.** Every batch's process is checked against
+  the kernel's current generation for that PID before its registration is
+  trusted, so a recycled PID never reuses an earlier process's tables.
+
+Run workers that you do not want profiled from a separate copy of the shim
+file: a different inode is a different uprobe target, and those workers then
+take the unattached fast path.
+
 ## What this does not yet cover
 
 - **Retention costs the target memory.** The shim captures every module's

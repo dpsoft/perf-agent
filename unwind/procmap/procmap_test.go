@@ -461,3 +461,42 @@ func TestWarmingBeforeExitKeepsTheMappingsResolvable(t *testing.T) {
 		t.Fatalf("got %q, want /usr/bin/shortlived", m.Path)
 	}
 }
+
+// Follow-mode observers must only invalidate: on a PID with no cache entry,
+// InvalidateAddrCached reads nothing from /proc and creates no entry.
+func TestInvalidateAddrCachedNeverPopulates(t *testing.T) {
+	tmp := t.TempDir()
+	writePID(t, tmp, 5151, oneMapping)
+	r := NewResolver(WithProcRoot(tmp))
+
+	r.InvalidateAddrCached(5151, 0x400010)
+	if got := r.populateCountForTest(5151); got != 0 {
+		t.Fatalf("InvalidateAddrCached populated an uncached PID (%d reads)", got)
+	}
+	r.mu.Lock()
+	_, cached := r.cache[5151]
+	r.mu.Unlock()
+	if cached {
+		t.Fatal("InvalidateAddrCached created a cache entry")
+	}
+
+	// With an entry, an address outside it invalidates; inside, it keeps.
+	r.Warm(5151)
+	r.InvalidateAddrCached(5151, 0x400010)
+	r.mu.Lock()
+	_, kept := r.cache[5151]
+	r.mu.Unlock()
+	if !kept {
+		t.Fatal("an address inside the cached mappings dropped the entry")
+	}
+	r.InvalidateAddrCached(5151, 0x7f0000000000)
+	r.mu.Lock()
+	_, kept = r.cache[5151]
+	r.mu.Unlock()
+	if kept {
+		t.Fatal("an address outside the cached mappings kept the entry")
+	}
+	if got := r.populateCountForTest(5151); got != 1 {
+		t.Fatalf("populate ran %d times; only Warm may populate", got)
+	}
+}

@@ -23,6 +23,10 @@ type Config struct {
 	// SystemWide enables system-wide profiling of all processes.
 	SystemWide bool
 
+	// FollowChildren also profiles every descendant of PID, including
+	// processes it starts during the capture.
+	FollowChildren bool
+
 	// EnableCPUProfile enables CPU profiling with stack traces.
 	EnableCPUProfile bool
 
@@ -238,6 +242,12 @@ func WithPID(pid int) Option {
 }
 
 // WithSystemWide enables system-wide profiling.
+// WithFollowChildren also profiles every descendant of the target PID,
+// including processes it starts during the capture.
+func WithFollowChildren() Option {
+	return func(c *Config) { c.FollowChildren = true }
+}
+
 func WithSystemWide() Option {
 	return func(c *Config) {
 		c.SystemWide = true

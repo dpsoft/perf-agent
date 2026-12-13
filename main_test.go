@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/dpsoft/perf-agent/perfagent"
 	"os"
 	"strconv"
 	"strings"
@@ -71,4 +72,16 @@ func TestGenerateOutputNameShapes(t *testing.T) {
 	assert.Regexp(t,
 		fmt.Sprintf(`^pid%d-\d{12}-off-cpu\.pb\.gz$`, pid),
 		generateOutputName(pid, false, "off-cpu", "pb.gz"))
+}
+
+func TestFollowChildrenFlagReachesTheConfig(t *testing.T) {
+	defer func(p int, f, m bool) { *flagPID, *flagFollowChildren, *flagPMU = p, f, m }(*flagPID, *flagFollowChildren, *flagPMU)
+	*flagPID, *flagFollowChildren, *flagPMU = 1, true, true
+	cfg := perfagent.DefaultConfig()
+	for _, o := range buildOptions() {
+		o(cfg)
+	}
+	if !cfg.FollowChildren {
+		t.Fatal("--follow-children did not set Config.FollowChildren")
+	}
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/dpsoft/perf-agent/unwind/interp"
+
 	"github.com/dpsoft/perf-agent/unwind/procmap"
 )
 
@@ -572,13 +574,23 @@ func (s *symbolResolver) sym(name string) (elf.Symbol, error) {
 // unit-tested up to (but not through) the real kernel map write, which
 // needs a live *ebpf.Map and so belongs to the root-gated integration
 // suite, not here.
-func Attach(pid uint32, libPath string, code []byte, m *BPFMaps, r FrameReader) (Result, error) {
+//
+// The py_procs write is the only per-PID publication, and it runs inside
+// fence; the discovery and validation before it do not. A refused fence
+// means the process changed owner meanwhile: nothing is written and the
+// result says so, with interp.ErrStale as its reason and no error.
+func Attach(pid uint32, libPath string, code []byte, m *BPFMaps, r FrameReader, fence interp.Fence) (Result, error) {
 	info, res := prepareInfo(pid, libPath, code, r)
 	if res.Refused != "" {
 		return res, nil
 	}
-	if err := m.PyProcs.Update(&pid, &info, ebpf.UpdateAny); err != nil {
+	ran, err := fence(func() error { return m.PyProcs.Update(&pid, &info, ebpf.UpdateAny) })
+	if err != nil {
 		return res, fmt.Errorf("pyunwind: install py_procs: %w", err)
+	}
+	if !ran {
+		res.Refused = "owner changed during enrolment"
+		res.Reason = interp.ErrStale
 	}
 	return res, nil
 }

@@ -32,6 +32,19 @@ type perf_dwarfCfiMissRatelimitKey struct {
 	TableId uint64
 }
 
+type perf_dwarfFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
+type perf_dwarfFollowedVal struct {
+	_           structs.HostLayout
+	CreatorTgid uint32
+	ExecRev     uint32
+}
+
 type perf_dwarfHandoffRange struct {
 	_     structs.HostLayout
 	Spans [3]struct {
@@ -102,6 +115,7 @@ const (
 	perf_dwarfMapCfiMissEvents       = "cfi_miss_events"
 	perf_dwarfMapCfiMissRatelimit    = "cfi_miss_ratelimit"
 	perf_dwarfMapCfiRules            = "cfi_rules"
+	perf_dwarfMapFollowed            = "followed"
 	perf_dwarfMapHandoffRanges       = "handoff_ranges"
 	perf_dwarfMapInterpProgs         = "interp_progs"
 	perf_dwarfMapInterpStats         = "interp_stats"
@@ -117,6 +131,7 @@ const (
 	perf_dwarfProgPerfDwarf          = "perf_dwarf"
 	perf_dwarfVarBtfAnchorCfiEntry   = "_btf_anchor_cfi_entry"
 	perf_dwarfVarBtfAnchorPidMapping = "_btf_anchor_pid_mapping"
+	perf_dwarfVarFollowMode          = "follow_mode"
 	perf_dwarfVarInterpEnabled       = "interp_enabled"
 	perf_dwarfVarKernelStacksEnabled = "kernel_stacks_enabled"
 	perf_dwarfVarSystemWide          = "system_wide"
@@ -177,6 +192,7 @@ type perf_dwarfMapSpecs struct {
 	CfiMissEvents     *ebpf.MapSpec `ebpf:"cfi_miss_events"`
 	CfiMissRatelimit  *ebpf.MapSpec `ebpf:"cfi_miss_ratelimit"`
 	CfiRules          *ebpf.MapSpec `ebpf:"cfi_rules"`
+	Followed          *ebpf.MapSpec `ebpf:"followed"`
 	HandoffRanges     *ebpf.MapSpec `ebpf:"handoff_ranges"`
 	InterpProgs       *ebpf.MapSpec `ebpf:"interp_progs"`
 	InterpStats       *ebpf.MapSpec `ebpf:"interp_stats"`
@@ -195,6 +211,7 @@ type perf_dwarfMapSpecs struct {
 type perf_dwarfVariableSpecs struct {
 	BtfAnchorCfiEntry   *ebpf.VariableSpec `ebpf:"_btf_anchor_cfi_entry"`
 	BtfAnchorPidMapping *ebpf.VariableSpec `ebpf:"_btf_anchor_pid_mapping"`
+	FollowMode          *ebpf.VariableSpec `ebpf:"follow_mode"`
 	InterpEnabled       *ebpf.VariableSpec `ebpf:"interp_enabled"`
 	KernelStacksEnabled *ebpf.VariableSpec `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.VariableSpec `ebpf:"system_wide"`
@@ -224,6 +241,7 @@ type perf_dwarfMaps struct {
 	CfiMissEvents     *ebpf.Map `ebpf:"cfi_miss_events"`
 	CfiMissRatelimit  *ebpf.Map `ebpf:"cfi_miss_ratelimit"`
 	CfiRules          *ebpf.Map `ebpf:"cfi_rules"`
+	Followed          *ebpf.Map `ebpf:"followed"`
 	HandoffRanges     *ebpf.Map `ebpf:"handoff_ranges"`
 	InterpProgs       *ebpf.Map `ebpf:"interp_progs"`
 	InterpStats       *ebpf.Map `ebpf:"interp_stats"`
@@ -242,6 +260,7 @@ func (m *perf_dwarfMaps) Close() error {
 		m.CfiMissEvents,
 		m.CfiMissRatelimit,
 		m.CfiRules,
+		m.Followed,
 		m.HandoffRanges,
 		m.InterpProgs,
 		m.InterpStats,
@@ -261,6 +280,7 @@ func (m *perf_dwarfMaps) Close() error {
 type perf_dwarfVariables struct {
 	BtfAnchorCfiEntry   *ebpf.Variable `ebpf:"_btf_anchor_cfi_entry"`
 	BtfAnchorPidMapping *ebpf.Variable `ebpf:"_btf_anchor_pid_mapping"`
+	FollowMode          *ebpf.Variable `ebpf:"follow_mode"`
 	InterpEnabled       *ebpf.Variable `ebpf:"interp_enabled"`
 	KernelStacksEnabled *ebpf.Variable `ebpf:"kernel_stacks_enabled"`
 	SystemWide          *ebpf.Variable `ebpf:"system_wide"`

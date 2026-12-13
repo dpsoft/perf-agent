@@ -194,41 +194,105 @@ type PopulatePIDMappingsArgs struct {
 	LengthMap *ebpf.Map // pid_mapping_lengths
 }
 
+// PopulatePIDMappings installs args.Mappings for args.PID. It is a staged
+// commit: on failure the previous mappings stay visible, or, if even the
+// rollback fails, the PID has none.
 func PopulatePIDMappings(args PopulatePIDMappingsArgs) error {
+	_, err := commitPIDMappings(args)
+	return err
+}
+
+// commitResult says where a staged commit left the PID's mappings.
+type commitResult uint8
+
+const (
+	committed  commitResult = iota // the new mappings and length are live
+	rolledBack                     // the previous state is live, untouched or restored
+	poisoned                       // the rollback failed; the PID's entries were deleted
+)
+
+// Test seams for the two writes a commit can fail between.
+var (
+	updateLength = func(m *ebpf.Map, pid, n uint32) error {
+		return m.Update(pid, n, ebpf.UpdateAny)
+	}
+	restoreOuter = func(m *ebpf.Map, pid uint32, old *ebpf.Map) error {
+		if old == nil {
+			return m.Delete(pid)
+		}
+		return m.Update(pid, uint32(old.FD()), ebpf.UpdateAny)
+	}
+)
+
+// commitPIDMappings publishes a PID's mappings without ever leaving new rows
+// visible next to an old length:
+//  1. build the new inner map completely; a failure touches nothing;
+//  2. keep the old inner map open (from the outer entry's ID) and read the
+//     old length;
+//  3. point the outer entry at the new inner map;
+//  4. write the new length;
+//  5. if that fails, point the outer entry back at the old inner map (or
+//     delete it if there was none) and leave the length alone;
+//  6. if that fails too, delete both entries, so the walker falls back to
+//     frame pointers for the PID, and report poisoned. The caller keeps
+//     every table either state may reference.
+func commitPIDMappings(args PopulatePIDMappingsArgs) (commitResult, error) {
 	if len(args.Mappings) == 0 {
-		return fmt.Errorf("ehmaps: PopulatePIDMappings: no mappings")
+		return rolledBack, fmt.Errorf("ehmaps: PopulatePIDMappings: no mappings")
 	}
 	if len(args.Mappings) > MaxPIDMappings {
-		return fmt.Errorf("ehmaps: PopulatePIDMappings: %d > MaxPIDMappings=%d",
+		return rolledBack, fmt.Errorf("ehmaps: PopulatePIDMappings: %d > MaxPIDMappings=%d",
 			len(args.Mappings), MaxPIDMappings)
 	}
-	spec := &ebpf.MapSpec{
+	inner, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type:       ebpf.Array,
 		KeySize:    4,
 		ValueSize:  PIDMappingByteSize,
 		MaxEntries: MaxPIDMappings,
 		Flags:      BPF_F_INNER_MAP,
-	}
-	inner, err := ebpf.NewMap(spec)
+	})
 	if err != nil {
-		return fmt.Errorf("ehmaps: create inner pid_mappings map: %w", err)
+		return rolledBack, fmt.Errorf("ehmaps: create inner pid_mappings map: %w", err)
 	}
+	defer func() { _ = inner.Close() }()
 	for i, m := range args.Mappings {
-		key := uint32(i)
-		if err := inner.Update(key, MarshalPIDMapping(m), ebpf.UpdateAny); err != nil {
-			_ = inner.Close()
-			return fmt.Errorf("ehmaps: write pid_mapping[%d]: %w", i, err)
+		if err := inner.Update(uint32(i), MarshalPIDMapping(m), ebpf.UpdateAny); err != nil {
+			return rolledBack, fmt.Errorf("ehmaps: write pid_mapping[%d]: %w", i, err)
 		}
 	}
-	if err := args.OuterMap.Update(args.PID, uint32(inner.FD()), ebpf.UpdateAny); err != nil {
-		_ = inner.Close()
-		return fmt.Errorf("ehmaps: install inner pid_mappings map: %w", err)
-	}
-	_ = inner.Close()
 
-	length := uint32(len(args.Mappings))
-	if err := args.LengthMap.Update(args.PID, length, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("ehmaps: write pid mapping length: %w", err)
+	var old *ebpf.Map
+	var oldID uint32
+	switch err := args.OuterMap.Lookup(args.PID, &oldID); {
+	case err == nil:
+		if old, err = ebpf.NewMapFromID(ebpf.MapID(oldID)); err != nil {
+			return rolledBack, fmt.Errorf("ehmaps: hold previous pid_mappings map: %w", err)
+		}
+		defer func() { _ = old.Close() }()
+	case !errors.Is(err, ebpf.ErrKeyNotExist):
+		return rolledBack, fmt.Errorf("ehmaps: read previous pid_mappings entry: %w", err)
 	}
-	return nil
+
+	if err := args.OuterMap.Update(args.PID, uint32(inner.FD()), ebpf.UpdateAny); err != nil {
+		return rolledBack, fmt.Errorf("ehmaps: install inner pid_mappings map: %w", err)
+	}
+	lerr := updateLength(args.LengthMap, args.PID, uint32(len(args.Mappings)))
+	if lerr == nil {
+		return committed, nil
+	}
+	lerr = fmt.Errorf("ehmaps: write pid mapping length: %w", lerr)
+	if rerr := restoreOuter(args.OuterMap, args.PID, old); rerr == nil {
+		return rolledBack, lerr
+	} else {
+		lerr = errors.Join(lerr, fmt.Errorf("ehmaps: roll back pid_mappings: %w", rerr))
+	}
+	derr := args.OuterMap.Delete(args.PID)
+	if derr != nil && errors.Is(derr, ebpf.ErrKeyNotExist) {
+		derr = nil
+	}
+	lenErr := args.LengthMap.Delete(args.PID)
+	if lenErr != nil && errors.Is(lenErr, ebpf.ErrKeyNotExist) {
+		lenErr = nil
+	}
+	return poisoned, errors.Join(lerr, derr, lenErr)
 }

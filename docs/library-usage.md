@@ -12,6 +12,10 @@ defer agent.Close()
 agent.Start(ctx); time.Sleep(10*time.Second); agent.Stop(ctx)
 ```
 
+`perfagent.WithFollowChildren()` also profiles the PID's descendants, as
+`--follow-children` does; see [Following child processes](usage.md#following-child-processes).
+`Stop` and `Close` stop following before they drain or close any profiler.
+
 See the [`perfagent` package docs](../perfagent/) for in-memory output, custom label enrichers, and metrics exporters.
 
 GPU sensors are an independent finite collector, usable without `Agent.Start`:

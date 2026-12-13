@@ -30,7 +30,7 @@ func (f *fakeModule) Spec() (*ebpf.CollectionSpec, error) {
 	return nil, errors.New("unused")
 }
 
-func (f *fakeModule) Enroll(uint32) (Range, bool, error) {
+func (f *fakeModule) Enroll(uint32, Fence) (Range, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -139,5 +139,25 @@ func TestCloseDoesNotRepeatCountersACallerAlreadyRendered(t *testing.T) {
 	}
 	if closeLines != 0 {
 		t.Errorf("Close rendered %d more lines after the caller had already done it", closeLines)
+	}
+}
+
+// retiringModule keeps its symbols on Retire.
+type retiringModule struct {
+	fakeModule
+	retired, detached int
+}
+
+func (m *retiringModule) Retire(uint32) error { m.retired++; return nil }
+func (m *retiringModule) Detach(uint32) error { m.detached++; return nil }
+
+// Set.Retire uses a module's Retire, which keeps what collect-time
+// symbolization needs, and falls back to Detach for a module without one.
+func TestSetRetirePrefersModuleRetire(t *testing.T) {
+	m := &retiringModule{}
+	s := &Set{stop: make(chan struct{}), entries: []*entry{{mod: m}}}
+	s.Retire(7, t.Logf)
+	if m.retired != 1 || m.detached != 0 {
+		t.Fatalf("retired %d detached %d, want 1 and 0", m.retired, m.detached)
 	}
 }

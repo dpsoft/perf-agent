@@ -7,15 +7,18 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
+	"github.com/dpsoft/perf-agent/unwind/interp"
 )
 
 // interpEnroller is the part of *interp.Set the system-wide path drives.
 // Narrowed to an interface so the bookkeeping below can be tested without
 // loading a BPF object or stopping a real process.
 type interpEnroller interface {
-	Enroll(pid uint32, logf func(format string, args ...any)) bool
+	EnrollFenced(pid uint32, fence interp.Fence, logf func(format string, args ...any)) interp.EnrollResult
 	Detach(pid uint32, logf func(format string, args ...any))
+	SetRetryFailureHook(fn func(pid uint32, err error))
 }
 
 // lazyEnrolQueue bounds the PIDs waiting for a first look. A PID that does not
@@ -68,6 +71,17 @@ type lazyInterp struct {
 	mu   sync.Mutex
 	pids map[uint32]pidInterpState
 
+	// Follow mode. Set before the first sample; nil means non-follow.
+	//   fenceFor: the fence and epoch of the PID's current owner, captured
+	//     when the worker starts on it; false skips a PID with no owner.
+	//   fenced: runs a cleanup only under a captured epoch.
+	//   admit: whether a sampled PID is followed at all.
+	//   failure: counts an interpreter failure, once per failure.
+	fenceFor func(pid uint32) (interp.Fence, proctree.Epoch, bool)
+	fenced   func(pid uint32, e proctree.Epoch, fn func() error) (bool, error)
+	admit    func(pid uint32) bool
+	failure  func()
+
 	queue chan uint32
 	stop  chan struct{}
 	wg    sync.WaitGroup
@@ -94,10 +108,61 @@ func newLazyInterp(set interpEnroller, logf func(format string, args ...any)) *l
 	return l
 }
 
+func (l *lazyInterp) setFence(f func(pid uint32) (interp.Fence, proctree.Epoch, bool)) {
+	l.fenceFor = f
+}
+
+func (l *lazyInterp) setFenced(f func(pid uint32, e proctree.Epoch, fn func() error) (bool, error)) {
+	l.fenced = f
+}
+
+func (l *lazyInterp) setAdmit(f func(pid uint32) bool) { l.admit = f }
+
+// setFailure is the one place interpreter failures are counted: a
+// first-attempt failure from EnrollFenced, and a retry that fails later.
+func (l *lazyInterp) setFailure(f func()) {
+	l.failure = f
+	l.set.SetRetryFailureHook(func(uint32, error) { f() })
+}
+
+// forget is the follow-mode exit: bookkeeping only. The owner's detach
+// callback has already removed the PID's module state, synchronously,
+// before calling this. A PID mid-enrolment is marked so its worker cleans
+// up under its own epoch; any other entry is dropped.
+func (l *lazyInterp) forget(pid uint32) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch l.pids[pid] {
+	case pidEnrolling, pidEnrollingExited:
+		// Kept until the worker that is inside Enroll finishes, however
+		// many transitions happen meanwhile: it is that worker's cue to
+		// clean up instead of recording a final state over a newer owner.
+		l.pids[pid] = pidEnrollingExited
+	default:
+		delete(l.pids, pid)
+	}
+}
+
 // sampled is called from the ring reader for every sample with a user stack.
 // It must stay cheap: one map lookup under a mutex for every PID already seen.
 func (l *lazyInterp) sampled(pid uint32) {
 	if l == nil || pid == 0 {
+		return
+	}
+	l.mu.Lock()
+	_, seen := l.pids[pid]
+	l.mu.Unlock()
+	if seen {
+		return
+	}
+	// The admission check takes the owner lock, and an owner transition
+	// holds that lock while its detach calls forget, which takes l.mu: it is
+	// evaluated with l.mu released, and the bookkeeping is rechecked after.
+	// The worker revalidates ownership before publishing anything.
+	if l.admit != nil && !l.admit(pid) {
 		return
 	}
 	l.mu.Lock()
@@ -139,9 +204,10 @@ func (l *lazyInterp) exited(pid uint32) {
 	st, seen := l.pids[pid]
 	switch {
 	case !seen:
-	case st == pidEnrolling:
+	case st == pidEnrolling || st == pidEnrollingExited:
 		// The worker owns it until Enroll returns; detaching now would race
-		// the record Enroll is about to write.
+		// the record Enroll is about to write. A repeated exit keeps the
+		// marker for the same reason.
 		l.pids[pid] = pidEnrollingExited
 	default:
 		delete(l.pids, pid)
@@ -175,8 +241,26 @@ func (l *lazyInterp) enrol(pid uint32) {
 	l.pids[pid] = pidEnrolling
 	l.mu.Unlock()
 
+	// The owner is captured once, when the work starts: everything this
+	// enrolment publishes, and its cleanup, belongs to that owner.
+	fence, epoch, follow := interp.OpenFence, proctree.Epoch(0), false
+	if l.fenceFor != nil {
+		f, e, ok := l.fenceFor(pid)
+		if !ok {
+			l.mu.Lock()
+			delete(l.pids, pid) // not followed now; a later sample looks again
+			l.mu.Unlock()
+			return
+		}
+		fence, epoch, follow = f, e, true
+	}
+
 	l.offered.Add(1)
-	found := l.set.Enroll(pid, l.logf)
+	res := l.set.EnrollFenced(pid, fence, l.logf)
+	if res.Err != nil && l.failure != nil {
+		l.failure()
+	}
+	found := res.Recognised
 	if found {
 		l.recognised.Store(true)
 		l.claimed.Add(1)
@@ -194,7 +278,13 @@ func (l *lazyInterp) enrol(pid uint32) {
 	}
 	l.mu.Unlock()
 	if exited && found {
-		l.set.Detach(pid, l.logf)
+		if follow {
+			// Refused after a transition: the transition's detach already
+			// ran, and a newer owner's state must not be erased.
+			_, _ = l.fenced(pid, epoch, func() error { l.set.Detach(pid, l.logf); return nil })
+		} else {
+			l.set.Detach(pid, l.logf)
+		}
 	}
 }
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 )
 
 // ConsoleExporter outputs metrics to the console (stdout by default).
@@ -42,10 +44,15 @@ func (e *ConsoleExporter) Export(ctx context.Context, snapshot *MetricsSnapshot)
 	}
 
 	if !snapshot.SystemWide {
-		// Targeted mode (single PID)
-		for pid, m := range snapshot.Processes {
+		// Targeted mode: one PID, or in follow mode the root and its
+		// descendants, root first and the rest in PID order.
+		pids := slices.Sorted(maps.Keys(snapshot.Processes))
+		if i := slices.Index(pids, snapshot.Root); snapshot.Root != 0 && i > 0 {
+			pids = append(append([]uint32{snapshot.Root}, pids[:i]...), pids[i+1:]...)
+		}
+		for _, pid := range pids {
 			_, _ = fmt.Fprintf(e.Writer, "\n=== PMU Metrics (PID: %d) ===\n", pid)
-			e.printSinglePIDMetrics(m)
+			e.printSinglePIDMetrics(snapshot.Processes[pid])
 		}
 		return nil
 	}

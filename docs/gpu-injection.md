@@ -242,6 +242,117 @@ Run workers that you do not want profiled from a separate copy of the shim
 file: a different inode is a different uprobe target, and those workers then
 take the unattached fast path.
 
+## Activating GPU profiling in only some workers
+
+Every worker that inherits `CUDA_INJECTION64_PATH` initialises its own CUPTI,
+and an active worker costs memory in the worker, on the GPU and in the agent.
+With many workers that total grows with the worker count. `--gpu-max-workers`
+lets only some workers activate GPU profiling; the rest stay dormant and cost
+nothing measurable. CPU, off-CPU and PMU profiling of every followed process
+are unchanged.
+
+```bash
+# The application's environment: workers ask before they load CUPTI.
+export CUDA_INJECTION64_PATH=/opt/perf-agent/libperfagent-gpu-nvidia.so
+export PERFAGENT_GPU_ACTIVATION=grant
+
+# At most 4 workers active:
+perf-agent --gpu --gpu-shim "$CUDA_INJECTION64_PATH" --pid "$ROOT" --follow-children --gpu-max-workers=4
+# Or 10% of the workers that asked, at least 1 and at most 8:
+perf-agent --gpu --gpu-shim "$CUDA_INJECTION64_PATH" --pid "$ROOT" --follow-children \
+  --gpu-max-workers=10% --gpu-max-workers-min=1 --gpu-max-workers-max=8
+```
+
+### How it works
+
+- **Workers must run in grant mode.** With `PERFAGENT_GPU_ACTIVATION=grant` a
+  worker asks the agent for permission inside `cuInit`, before it loads CUPTI,
+  and loads it only if the answer is yes. Any other outcome — no answer, no
+  agent, a refusal, a timeout — leaves it dormant for its whole life. The
+  default, `always`, is today's behaviour, and a quota cannot hold such
+  workers: the agent serves them as before and reports them as
+  `noncompliant`. An unrecognised value of the variable means `grant`.
+- **The wait is bounded.** The question and the existing startup rendezvous
+  share one budget, `PERFAGENT_GPU_ENROLL_TIMEOUT_MS` (default 2000 ms), split
+  between them rather than added. Setting it to 0 in grant mode makes every
+  worker dormant.
+- **First come, first served.** Grants go to the first workers that ask, in
+  `cuInit` order. A percentage is of the workers that asked: with no exits,
+  10% of 64 grants the 1st, 11th, 21st, … asker, 7 in all.
+- **Dormant is for life.** A dormant worker never becomes active, and an
+  active one stays active until it exits. Grants move only when the
+  application recycles its workers (gunicorn's `max_requests`, for example).
+  A worker that started while no agent was running is dormant for life too.
+- **Only death frees a slot.** A worker's slot is released when the kernel
+  reports its whole process gone, never on a guess.
+- **One agent per shim.** The agent refuses to start if it cannot own both
+  the grant endpoint and the enroll endpoint for the shim: "another collector
+  owns the GPU grant or enroll endpoint for this shim". It needs Linux 6.5 or
+  newer (`SO_PEERPIDFD`), and refuses to start, naming the reason, below it.
+
+### After a restart
+
+A new agent does not know which workers the previous one granted, and a
+worker can be between its yes and loading CUPTI. So before it answers anyone,
+the agent counts every running worker that maps the shim as possibly active
+(`unknown`), and grants new workers only while the total stays under the
+limit. With `--gpu-max-workers=4` and 2 workers still running from before, 2
+new workers can be granted. An unknown worker that asks again may be granted
+without taking a second slot. If the running workers exceed the limit, no
+new worker is granted until enough of them exit. If the ledger
+(`--gpu-max-workers-ledger`, default 4096 records) cannot hold every running
+worker, the agent refuses to start rather than undercount. The GPU stacks of
+workers that were active before a restart use frame pointers until they
+enrol again or produce valid GPU data.
+
+### The report
+
+At the end of the run the follow report adds one line:
+
+```
+follow: gpu_workers: mode=count 4 target=4 live=64 charged=4 granted=4 unknown=0 adopted=0 rolled_back=0 denied=60 denied_throttled=0 denied_ledger_full=0 unknown_granted=0 unknown_denied=0 released_dead=0 unwatched_charged=0 noncompliant=0 overshoot=0 exhausted=true unhealthy=0 not_confirmed=0
+```
+
+`target`, `live`, `charged`, `overshoot` and `exhausted` describe the workers
+alive at the end; the other counts cover the whole run. Then one line per
+active worker that is not confirmed healthy, or that reported a CUPTI enable
+failure, at most 64:
+
+```
+follow: gpu_worker: pid=812345 start_ns=9182736450 state=granted health=unhealthy enable_failed=1 enabled=0 execs=0 zero_time=0 last_valid_age=n/a
+```
+
+A worker is `confirmed` once a valid kernel execution is attributed to it,
+`unhealthy` if it launched kernels or reported an enable failure and no valid
+execution followed within 30 s, and `not_confirmed` otherwise. Health never
+frees a slot.
+
+### What it costs, and the limits of these numbers
+
+Measured on one RTX 3090 (driver 620.70.06, CUDA/CUPTI 13.3.1, Linux 7.3.3)
+with 64 workers forked before `cuInit`, each launching kernels for about
+15 s. Activation was forced per worker in that measurement, not granted by the
+protocol above, so it measures the costs, not the protocol.
+
+| active workers | worker memory (USS total) | GPU memory | agent peak RSS |
+|---|---|---|---|
+| none (no shim) | 5604 MiB | 16512 MiB | – |
+| 0 | 5590 MiB | 16512 MiB | 98 MiB |
+| 4 | 5684 MiB | 16560 MiB | 358 MiB |
+| 16 | 5982 MiB | 16704 MiB | 767 MiB |
+| 64 | 6914 MiB | 17280 MiB | 827 MiB |
+
+- A dormant worker cost the same as one with no shim: 87.4 MiB against
+  87.6 MiB of host memory, and the same 258 MiB of GPU memory.
+- An active worker cost about 23 MiB more host memory and 12 MiB more GPU
+  memory than a dormant one, with the default 4 MiB activity buffers.
+- Throughput per worker was about the same active and dormant, in one 15 s
+  sample of this workload; no latency distribution was measured.
+- In that workload the collector stopped capturing more GPU time from about
+  16 active workers on, and evicted executions beyond that; a quota does not
+  fix that collector limit. The numbers vary with the GPU, the buffers and the
+  CUDA version.
+
 ## What this does not yet cover
 
 - **Retention costs the target memory.** The shim captures every module's

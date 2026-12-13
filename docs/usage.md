@@ -535,6 +535,10 @@ for concurrent writers with separate lock directories.
 | `--pid <PID>` | Target process ID | - |
 | `-a, --all` | System-wide (all processes) | `false` |
 | `--follow-children` | Also profile every descendant of `--pid`, including processes it starts during the capture; see [Following child processes](#following-child-processes) | `false` |
+| `--gpu-max-workers` | With `--follow-children --gpu`: let at most N, or P%, of the followed workers activate GPU profiling; workers must run with `PERFAGENT_GPU_ACTIVATION=grant`. See [GPU injection](gpu-injection.md#activating-gpu-profiling-in-only-some-workers) | - |
+| `--gpu-max-workers-min` | With a percentage: never allow fewer workers than this | `0` |
+| `--gpu-max-workers-max` | With a percentage: never allow more workers than this (`0`: no bound) | `0` |
+| `--gpu-max-workers-ledger` | Worker records the quota keeps, 1–65536 | `4096` |
 | `--per-pid` | Per-PID breakdown (only with `-a --pmu`) | `false` |
 | `--duration` | Collection duration | `10s` |
 | `--gpu-stack-memo` | Symbolized GPU launch stacks to remember for 2 s; `-1` disables | `4096` |

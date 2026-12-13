@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read-only, offline, needs no capabilities, checks every figure an agent
   states against the engine, and is built from source only. See
   [docs/mcp.md](docs/mcp.md).
+- `--gpu-max-workers=N` or `=P%` (library: `perfagent.WithGPUMaxWorkers`,
+  `WithGPUMaxWorkersPercent`) lets only some followed workers activate GPU
+  profiling; the others stay dormant and cost nothing measurable. Workers
+  opt in with `PERFAGENT_GPU_ACTIVATION=grant` and ask before they load
+  CUPTI; without the variable nothing changes. The cap holds across an agent
+  restart, and the follow report adds a `gpu_workers:` line and per-worker
+  health. Needs `--follow-children --gpu` and Linux 6.5 or newer.
 
 ## [1.5.3] - 2026-11-15
 

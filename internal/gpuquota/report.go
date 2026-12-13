@@ -42,6 +42,14 @@ type Report struct {
 	// most 64; LifetimesMore counts the rest.
 	Lifetimes     []LifetimeHealth
 	LifetimesMore int
+
+	// The grant endpoint's own counts, filled by the collector: requests
+	// decided, requests dropped unanswered (not a live followed lifetime,
+	// identity failures) or malformed, accepts retried after a temporary
+	// failure, death watches that errored, and the last reason.
+	GrantRequests, GrantDropped, GrantMalformed, GrantAcceptRetries uint64
+	WatchErrors                                                     uint64
+	GrantLastErr                                                    string
 }
 
 // LifetimeHealth is one worker's line in the report.
@@ -73,7 +81,7 @@ func (w LifetimeHealth) Line() string {
 // many more were left out.
 func (r Report) Lines() []string {
 	out := make([]string, 0, 2+len(r.Lifetimes))
-	out = append(out, r.Line())
+	out = append(out, r.Line(), r.GrantLine())
 	for _, w := range r.Lifetimes {
 		out = append(out, w.Line())
 	}
@@ -81,6 +89,13 @@ func (r Report) Lines() []string {
 		out = append(out, fmt.Sprintf("gpu_worker: +%d more", r.LifetimesMore))
 	}
 	return out
+}
+
+// GrantLine is what the grant endpoint saw, so a run where requests never
+// became candidates says why.
+func (r Report) GrantLine() string {
+	return fmt.Sprintf("gpu_grant: requests=%d dropped=%d malformed=%d accept_retries=%d denied_unbound=%d watch_errors=%d last_error=%q",
+		r.GrantRequests, r.GrantDropped, r.GrantMalformed, r.GrantAcceptRetries, r.DeniedUnbound, r.WatchErrors, r.GrantLastErr)
 }
 
 // Line is the report's one-line form, under the follow report.

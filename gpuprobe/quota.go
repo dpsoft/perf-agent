@@ -207,7 +207,12 @@ func (q *quotaState) start() {
 }
 
 func (q *quotaState) report() gpuquota.Report {
-	return q.ledger.Snapshot(time.Now(), q.healthT)
+	r := q.ledger.Snapshot(time.Now(), q.healthT)
+	gs := q.grant.snapshot()
+	r.GrantRequests, r.GrantDropped, r.GrantMalformed = gs.requests, gs.dropped, gs.malformed
+	r.GrantAcceptRetries, r.GrantLastErr = gs.acceptRetries, gs.lastErr
+	r.WatchErrors = q.watchErrors.Load()
+	return r
 }
 
 // close stops both endpoints and the watcher, then takes the final report:

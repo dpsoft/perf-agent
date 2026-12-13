@@ -367,3 +367,19 @@ func TestQuotaFinalReportIsTakenAfterTheSourcesStop(t *testing.T) {
 	assert.EqualValues(t, 0, q.final().ReleasedDead)
 	assert.Equal(t, 1, q.final().Charged)
 }
+
+// Requests the agent could not bind to a followed lifetime are dropped with
+// no reply; the report says how many and why, so an operator who pointed
+// --pid at the wrong root sees it.
+func TestQuotaReportShowsDroppedRequests(t *testing.T) {
+	withQuotaSeams(t, func(uint32) (bool, error) { return false, nil }, nil)
+	q, err := startTestQuota(t, quotaCfg(t, newGrantFollow(), 16)) // nothing followed
+	require.NoError(t, err)
+	q.start()
+	grantAddr, _ := shimAddrs(t)
+	require.Equal(t, "EOF", startGrantClient(t, "ask", grantAddr).reply(t))
+	require.Eventually(t, func() bool { return q.report().GrantDropped == 1 }, 5*time.Second, 10*time.Millisecond)
+	lines := strings.Join(q.report().Lines(), "\n")
+	assert.Contains(t, lines, "gpu_grant: requests=0 dropped=1 malformed=0 accept_retries=0 denied_unbound=0 watch_errors=0 last_error=")
+	assert.Contains(t, lines, "is not followed")
+}

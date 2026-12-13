@@ -3,6 +3,7 @@ package gpuquota
 import (
 	"errors"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 )
@@ -700,12 +701,15 @@ func TestHealthListCappedAt64(t *testing.T) {
 	if got := lines[len(lines)-1]; got != "gpu_worker: +2 more" {
 		t.Fatalf("last line %q", got)
 	}
-	if len(lines) != 1+64+1 {
+	if !strings.HasPrefix(lines[1], "gpu_grant: ") {
+		t.Fatalf("second line %q, want the grant line", lines[1])
+	}
+	if len(lines) != 2+64+1 {
 		t.Fatalf("%d lines", len(lines))
 	}
 	want := "gpu_worker: pid=1 start_ns=1000 state=granted health=not_confirmed enable_failed=0 enabled=0 execs=0 zero_time=0 last_valid_age=n/a"
-	if lines[1] != want {
-		t.Fatalf("detail line\n got %s\nwant %s", lines[1], want)
+	if lines[2] != want {
+		t.Fatalf("detail line\n got %s\nwant %s", lines[2], want)
 	}
 }
 

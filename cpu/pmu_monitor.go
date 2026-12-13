@@ -153,6 +153,10 @@ func (m *PMUMonitor) PrintMetricsRootFirst(root uint32) {
 	m.collector.PrintMetricsRootFirst(root)
 }
 
+// SetFollowRoot marks root as the followed root, so exported snapshots
+// carry it and console output prints it first.
+func (m *PMUMonitor) SetFollowRoot(root uint32) { m.collector.root = root }
+
 func (m *PMUMonitor) PrintMetrics(systemWide, perPID bool) {
 	m.collector.PrintMetrics(systemWide, perPID)
 }

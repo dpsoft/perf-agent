@@ -21,6 +21,7 @@ type CPUUsageCollector struct {
 	reader       *ringbuf.Reader
 	metrics      map[uint32]*PidMetrics
 	lastPollTime time.Time
+	root         uint32 // the followed root, in follow mode
 }
 
 type CpuStat struct {
@@ -374,6 +375,7 @@ func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
 // GetSnapshot returns a metrics snapshot for export.
 func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapshot {
 	snapshot := metrics.NewMetricsSnapshot(systemWide)
+	snapshot.Root = c.root
 
 	for pid, m := range c.metrics {
 		pm := &metrics.ProcessMetrics{

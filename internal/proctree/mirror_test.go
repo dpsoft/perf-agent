@@ -428,3 +428,28 @@ func TestUnreplayedPendingGenerationNeverDeliversRemoved(t *testing.T) {
 	m.expire(clk.now())
 	require.Equal(t, []string{"added 7@200"}, rec.log, "7@100 was never Added to this subscriber")
 }
+
+// A tombstone cancelled by PID reuse never delivers Removed, so its delivery
+// record must go with it: reusing one PID many times stays bounded.
+func TestRepeatedPIDReuseKeepsDeliveryRecordBounded(t *testing.T) {
+	m, _, rec := newTestMirror()
+	for i := range uint64(10000) {
+		m.apply(fork(7, 100+i))
+		m.apply(exit(7, 100+i))
+	}
+	require.LessOrEqual(t, len(m.delivered), 1)
+	require.Zero(t, rec.count("removed"))
+}
+
+// Frozen tombstones dropped past the frozen cap never deliver either.
+func TestFrozenDropForgetsDeliveryRecord(t *testing.T) {
+	m, _, _ := newTestMirror()
+	for i := range uint32(70000) {
+		m.apply(fork(1000+i, 1))
+	}
+	m.freeze()
+	for i := range uint32(70000) {
+		m.apply(exit(1000+i, 1))
+	}
+	require.LessOrEqual(t, len(m.delivered), 65536)
+}

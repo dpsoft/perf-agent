@@ -196,7 +196,9 @@ func (m *mirror) add(mem Member) bool {
 	}
 	if e, ok := m.tombByPID[g.TGID]; ok && e.Value.(tombstone).gen != g {
 		// A new lifetime over a retained tombstone: the owner transition
-		// releases the old state, so the tombstone is cancelled, not torn down.
+		// releases the old state, so the tombstone is cancelled, not torn
+		// down, and its Removed will never be sent.
+		delete(m.delivered, e.Value.(tombstone).gen)
 		m.dropTomb(e)
 		m.c.PIDReused++
 	} else if m.retiredPID[g.TGID] > 0 {
@@ -222,7 +224,9 @@ func (m *mirror) retire(g Gen) {
 	m.c.TombstonePeak = max(m.c.TombstonePeak, m.tombs.Len())
 	if m.frozen {
 		if m.tombs.Len() > tombstoneFrozenCap {
-			m.dropTomb(m.tombs.Front())
+			front := m.tombs.Front()
+			delete(m.delivered, front.Value.(tombstone).gen) // never delivered now
+			m.dropTomb(front)
 			m.c.TombstoneDroppedFrozen++
 		}
 		return

@@ -1,6 +1,7 @@
 package proctree
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -327,4 +328,23 @@ func TestFreezeSilencesDispatchEvenWhenTheLoopStalls(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond)
 	require.Equal(t, after, b.count(), "a callback was delivered after Freeze returned")
+}
+
+// A kernel whose task iterator ignores the pidfd filter (before 6.1) breaks
+// every ownership query. Start runs that query on the root once and refuses
+// with a named error instead of profiling with every owner failing.
+func TestSelfQueryRefusesAKernelWhoseQueryFails(t *testing.T) {
+	root := Gen{TGID: 7, StartNS: 100}
+	require.NoError(t, checkCurrentQuery(func(uint32) (Gen, bool, error) { return root, true, nil }, root))
+
+	err := checkCurrentQuery(func(uint32) (Gen, bool, error) {
+		return Gen{}, false, errors.New("record for tgid 1, asked for 7")
+	}, root)
+	require.ErrorContains(t, err, "follow mode needs Linux 6.1 or newer")
+	require.ErrorContains(t, err, "record for tgid 1")
+
+	err = checkCurrentQuery(func(uint32) (Gen, bool, error) { return Gen{}, false, nil }, root)
+	require.ErrorContains(t, err, "follow mode needs Linux 6.1 or newer")
+	err = checkCurrentQuery(func(uint32) (Gen, bool, error) { return Gen{TGID: 7, StartNS: 99}, true, nil }, root)
+	require.ErrorContains(t, err, "follow mode needs Linux 6.1 or newer")
 }

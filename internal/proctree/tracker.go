@@ -154,6 +154,9 @@ func Start(cfg Config) (*Tracker, error) {
 		return fail(err)
 	}
 	t.boot = res
+	if err := checkCurrentQuery(kt.current, res.Root); err != nil {
+		return fail(err)
+	}
 	t.drainRing()
 	t.rd.SetDeadline(time.Time{})
 	t.reconcileOnce()
@@ -600,4 +603,19 @@ func procComm(tgid uint32) string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// checkCurrentQuery runs the authoritative membership query on the root just
+// seeded, once, before anything relies on it. Bootstrap works on kernels
+// whose task iterator ignores the pidfd filter (before 6.1); the query does
+// not, and every owner would then fail one by one during the capture.
+func checkCurrentQuery(current func(uint32) (Gen, bool, error), root Gen) error {
+	g, ok, err := current(root.TGID)
+	switch {
+	case err != nil:
+		return fmt.Errorf("follow mode needs Linux 6.1 or newer (a pidfd-filtered task iterator): querying the root: %w", err)
+	case !ok || g != root:
+		return fmt.Errorf("follow mode needs Linux 6.1 or newer (a pidfd-filtered task iterator): the query on root %d returned %v (followed %v)", root.TGID, g, ok)
+	}
+	return nil
 }

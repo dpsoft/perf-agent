@@ -87,12 +87,12 @@ func (kt *kernelTree) runPass() error {
 	if err != nil {
 		return fmt.Errorf("attach task iterator: %w", err)
 	}
-	defer it.Close()
+	defer func() { _ = it.Close() }()
 	r, err := it.Open()
 	if err != nil {
 		return fmt.Errorf("open task iterator: %w", err)
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	if _, err := io.Copy(io.Discard, r); err != nil {
 		return fmt.Errorf("read task iterator: %w", err)
 	}

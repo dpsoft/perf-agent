@@ -254,7 +254,7 @@ func commitPIDMappings(args PopulatePIDMappingsArgs) (commitResult, error) {
 	if err != nil {
 		return rolledBack, fmt.Errorf("ehmaps: create inner pid_mappings map: %w", err)
 	}
-	defer inner.Close()
+	defer func() { _ = inner.Close() }()
 	for i, m := range args.Mappings {
 		if err := inner.Update(uint32(i), MarshalPIDMapping(m), ebpf.UpdateAny); err != nil {
 			return rolledBack, fmt.Errorf("ehmaps: write pid_mapping[%d]: %w", i, err)
@@ -268,7 +268,7 @@ func commitPIDMappings(args PopulatePIDMappingsArgs) (commitResult, error) {
 		if old, err = ebpf.NewMapFromID(ebpf.MapID(oldID)); err != nil {
 			return rolledBack, fmt.Errorf("ehmaps: hold previous pid_mappings map: %w", err)
 		}
-		defer old.Close()
+		defer func() { _ = old.Close() }()
 	case !errors.Is(err, ebpf.ErrKeyNotExist):
 		return rolledBack, fmt.Errorf("ehmaps: read previous pid_mappings entry: %w", err)
 	}

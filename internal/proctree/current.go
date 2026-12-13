@@ -90,7 +90,7 @@ func (kt *kernelTree) current(pid uint32) (Gen, bool, error) {
 		_ = unix.Close(0)
 		return Gen{}, false, err
 	}
-	defer unix.Close(pidfd)
+	defer func() { _ = unix.Close(pidfd) }()
 
 	raw, err := readTaskIterByPidfd(kt.objs.GenQuery, pidfd)
 	if err != nil {

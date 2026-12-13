@@ -56,7 +56,7 @@ func followProfiler(t *testing.T, root int) (*Profiler, *proctree.Tracker) {
 		_ = tr.Freeze()
 		_ = p.Close()
 		_ = tr.Close()
-		sym.Close()
+		_ = sym.Close()
 	})
 	return p, tr
 }
@@ -200,7 +200,7 @@ func liveRowStarts(t *testing.T, s *session, pid uint32) map[uint64]bool {
 	if err != nil {
 		t.Fatalf("inner: %v", err)
 	}
-	defer inner.Close()
+	defer func() { _ = inner.Close() }()
 	starts := map[uint64]bool{}
 	for i := range n {
 		row := make([]byte, ehmaps.PIDMappingByteSize)
@@ -253,4 +253,3 @@ func TestReexecSameBinaryReplacesLibraryRanges(t *testing.T) {
 	}
 	h.step()
 }
-

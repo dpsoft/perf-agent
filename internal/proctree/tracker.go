@@ -118,12 +118,12 @@ func Start(cfg Config) (*Tracker, error) {
 		return nil, err
 	}
 	t := &Tracker{
-		cfg:      cfg,
-		kt:       kt,
-		failures: make(map[Signal]uint64),
-		view:     make(map[uint32]Member),
-		eventCh:  make(chan event, 4096),
-		cmdCh:    make(chan command),
+		cfg:       cfg,
+		kt:        kt,
+		failures:  make(map[Signal]uint64),
+		view:      make(map[uint32]Member),
+		eventCh:   make(chan event, 4096),
+		cmdCh:     make(chan command),
 		stop:      make(chan struct{}),
 		loopDone:  make(chan struct{}),
 		freezeAck: 5 * time.Second,
@@ -164,7 +164,7 @@ func requireLeader(pid uint32) error {
 	if err != nil {
 		return fmt.Errorf("process %d not found: %w", pid, ErrRootNotFound)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if v, ok := strings.CutPrefix(sc.Text(), "Tgid:"); ok {

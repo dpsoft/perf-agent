@@ -46,18 +46,6 @@ func (r *syncRecorder) has(prefix string) bool {
 	return false
 }
 
-func (r *syncRecorder) count(prefix string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n := 0
-	for _, l := range r.log {
-		if strings.HasPrefix(l, prefix) {
-			n++
-		}
-	}
-	return n
-}
-
 func (r *syncRecorder) len() int { r.mu.Lock(); defer r.mu.Unlock(); return len(r.log) }
 
 // startSelfTracker follows this test binary, so every child it starts is a
@@ -213,7 +201,7 @@ func TestStartRefusesAThreadID(t *testing.T) {
 		require.NoError(t, err)
 		for _, e := range entries {
 			if e.Name() != fmt.Sprint(os.Getpid()) {
-				fmt.Sscan(e.Name(), &tid)
+				_, _ = fmt.Sscan(e.Name(), &tid)
 				break
 			}
 		}

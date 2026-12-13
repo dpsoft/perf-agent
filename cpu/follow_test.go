@@ -42,7 +42,7 @@ func TestPMUFollowModeAdmitsFollowedOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start tracker: %v", err)
 	}
-	defer tr.Close()
+	defer func() { _ = tr.Close() }()
 	cpus := make([]uint, runtime.NumCPU())
 	for i := range cpus {
 		cpus[i] = uint(i)

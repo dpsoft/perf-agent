@@ -44,7 +44,7 @@ func rowsOf(t *testing.T, outer *ebpf.Map, pid uint32, n int) [][]byte {
 	if err != nil {
 		t.Fatalf("open inner %d: %v", id, err)
 	}
-	defer inner.Close()
+	defer func() { _ = inner.Close() }()
 	var rows [][]byte
 	for i := range n {
 		b := make([]byte, PIDMappingByteSize)

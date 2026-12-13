@@ -95,7 +95,7 @@ func (l *logSink) has(sub string) bool {
 func TestARefusedFenceInstallsNoClaimAndIsNotAFailure(t *testing.T) {
 	f := &scriptedModule{steps: []step{stepPublish}}
 	s := &Set{stop: make(chan struct{}), entries: []*entry{{mod: f}}}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	var log logSink
 	res := s.EnrollFenced(7, refusing, log.logf)
 	if !res.Recognised || !res.Stale || res.Err != nil {
@@ -136,7 +136,7 @@ func TestARetryAfterTransitionPublishesNothing(t *testing.T) {
 	open = false // the owner changes before the retry runs
 	omu.Unlock()
 	time.Sleep(60 * time.Millisecond)
-	s.Close()
+	_ = s.Close()
 	if f.pubs() != 0 || hook != 0 || log.has("REFUSED") {
 		t.Fatalf("after a transition the retry published %d, hook %d, refused-logged %v", f.pubs(), hook, log.has("REFUSED"))
 	}
@@ -155,7 +155,7 @@ func TestFirstFailureAndRetryFailureAreEachCountedOnce(t *testing.T) {
 	if res := s.EnrollFenced(7, OpenFence, log.logf); res.Err == nil || hook != 0 {
 		t.Fatalf("first-attempt failure: res %+v hook %d, want Err and no hook", res, hook)
 	}
-	s.Close()
+	_ = s.Close()
 
 	retryFail := &scriptedModule{steps: []step{stepRetryable, stepFail}}
 	s = &Set{stop: make(chan struct{}), entries: []*entry{{mod: retryFail}}}
@@ -165,7 +165,7 @@ func TestFirstFailureAndRetryFailureAreEachCountedOnce(t *testing.T) {
 		t.Fatalf("a retryable first attempt is not this call's failure: %v", res.Err)
 	}
 	time.Sleep(60 * time.Millisecond)
-	s.Close()
+	_ = s.Close()
 	if hook != 1 {
 		t.Fatalf("a retry ending in failure fired the hook %d times, want 1", hook)
 	}
@@ -181,7 +181,7 @@ func TestFirstFailureAndRetryFailureAreEachCountedOnce(t *testing.T) {
 	}
 	s.EnrollFenced(7, staleAfterFirst, log.logf)
 	time.Sleep(60 * time.Millisecond)
-	s.Close()
+	_ = s.Close()
 	if hook != 0 {
 		t.Fatalf("a retry ending stale fired the hook %d times, want 0", hook)
 	}
@@ -230,7 +230,7 @@ func TestFailuresAfterATransitionAreStaleOnEveryPath(t *testing.T) {
 			}
 			sf.close() // the owner changes while discovery keeps failing
 			time.Sleep(60 * time.Millisecond)
-			s.Close()
+			_ = s.Close()
 			if hook != 0 || log.has("REFUSED") || log.has("gave up") {
 				t.Fatalf("stale retry counted: hook %d, REFUSED %v, gave up %v", hook, log.has("REFUSED"), log.has("gave up"))
 			}
@@ -240,7 +240,7 @@ func TestFailuresAfterATransitionAreStaleOnEveryPath(t *testing.T) {
 	t.Run("first attempt fails after the owner changed", func(t *testing.T) {
 		f := &scriptedModule{steps: []step{stepFail}}
 		s := &Set{stop: make(chan struct{}), entries: []*entry{{mod: f}}}
-		defer s.Close()
+		defer func() { _ = s.Close() }()
 		var log logSink
 		res := s.EnrollFenced(7, refusing, log.logf)
 		if res.Err != nil || !res.Stale || log.has("REFUSED") {

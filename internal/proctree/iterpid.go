@@ -79,7 +79,7 @@ func readTaskIterByPidfd(prog *ebpf.Program, pidfd int) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create pidfd task iterator link: %w", err)
 	}
-	defer unix.Close(linkFd)
+	defer func() { _ = unix.Close(linkFd) }()
 
 	ic := iterCreateAttr{linkFd: uint32(linkFd)}
 	iterFd, err := bpfSyscall(bpfCmdIterCreate, unsafe.Pointer(&ic), unsafe.Sizeof(ic))
@@ -87,7 +87,7 @@ func readTaskIterByPidfd(prog *ebpf.Program, pidfd int) ([]byte, error) {
 		return nil, fmt.Errorf("create pidfd task iterator: %w", err)
 	}
 	f := os.NewFile(uintptr(iterFd), "bpf_iter_gen_query")
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("read pidfd task iterator: %w", err)

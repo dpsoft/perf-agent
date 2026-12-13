@@ -24,12 +24,12 @@ func TestOffCPUFollowAdmitsAndLabelsAFollowedChild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start tracker: %v", err)
 	}
-	defer tr.Close()
+	defer func() { _ = tr.Close() }()
 	sym, err := symbolize.NewLocalSymbolizer()
 	if err != nil {
 		t.Fatalf("symbolizer: %v", err)
 	}
-	defer sym.Close()
+	defer func() { _ = sym.Close() }()
 	pr, err := NewProfiler(0, false, nil, nil, sym, nil, false, tr)
 	if err != nil {
 		t.Fatalf("profiler: %v", err)

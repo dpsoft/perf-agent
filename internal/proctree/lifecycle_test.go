@@ -195,7 +195,7 @@ func drainOverflow(t *testing.T, kt *kernelTree) []proctreeEvent {
 	t.Helper()
 	rd, err := ringbuf.NewReader(kt.objs.ProctreeEvents)
 	require.NoError(t, err)
-	defer rd.Close()
+	defer func() { _ = rd.Close() }()
 	// Set before the first Read, never while one is blocked.
 	rd.SetDeadline(time.Now().Add(200 * time.Millisecond))
 	var out []proctreeEvent

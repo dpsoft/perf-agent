@@ -107,7 +107,7 @@ func TestNonZeroFDMovesDescriptorZero(t *testing.T) {
 	moved, err := nonZeroFD(fd)
 	require.NoError(t, err)
 	require.Positive(t, moved)
-	defer unix.Close(moved)
+	defer func() { _ = unix.Close(moved) }()
 	_, err = unix.FcntlInt(0, unix.F_GETFD, 0)
 	require.Error(t, err, "descriptor 0 was released")
 

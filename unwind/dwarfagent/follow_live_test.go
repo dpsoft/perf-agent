@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -193,11 +194,19 @@ func liveRowStarts(t *testing.T, s *session, pid uint32) map[uint64]bool {
 	if err := s.objs.PIDMappingLengthsMap().Lookup(pid, &n); err != nil {
 		return nil
 	}
+	// The two lookups are not atomic: a refresh can drop or replace the
+	// PID's rows between them. That is a state to poll past, not a failure.
 	if err := s.objs.PIDMappingsMap().Lookup(pid, &id); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
 		t.Fatalf("pid_mappings: %v", err)
 	}
 	inner, err := ebpf.NewMapFromID(ebpf.MapID(id))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		t.Fatalf("inner: %v", err)
 	}
 	defer func() { _ = inner.Close() }()
@@ -205,6 +214,9 @@ func liveRowStarts(t *testing.T, s *session, pid uint32) map[uint64]bool {
 	for i := range n {
 		row := make([]byte, ehmaps.PIDMappingByteSize)
 		if err := inner.Lookup(i, &row); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				return nil
+			}
 			t.Fatalf("row %d: %v", i, err)
 		}
 		starts[binary.LittleEndian.Uint64(row)] = true

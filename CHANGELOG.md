@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `--follow-children` (library: `perfagent.WithFollowChildren()`) profiles
+  `--pid` and every process descended from it, including processes started
+  during the capture, such as gunicorn workers or torchrun training
+  processes. It works with `--profile`, `--offcpu`, `--pmu` and `--gpu`, needs
+  the host PID namespace, and reports at the end of the run which processes
+  were followed and what was missed. Linux 6.2 or newer; validated on 6.6
+  and 7.3.
+
 ## [1.5.3] - 2026-11-15
 
 A fix release that adds support for Linux 7.1 and later. The kernel floor is

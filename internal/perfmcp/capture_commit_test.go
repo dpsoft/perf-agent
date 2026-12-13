@@ -877,6 +877,7 @@ func TestRemoveByIdentityNeverRemovesWhatItCannotProve(t *testing.T) {
 		if id.SHA256, err = hashFile(f); err != nil {
 			t.Fatal(err)
 		}
+		id.Gen = fileGen(f)
 		return id
 	}
 	gone := func(name string) bool {

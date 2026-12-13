@@ -59,6 +59,7 @@ func recordedIdentity(t *testing.T, root *os.Root, name string) fileIdentity {
 	if id.SHA256, err = hashFile(f); err != nil {
 		t.Fatal(err)
 	}
+	id.Gen = fileGen(f)
 	return id
 }
 

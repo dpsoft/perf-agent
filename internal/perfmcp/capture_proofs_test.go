@@ -420,6 +420,30 @@ func TestAHeartbeatWithMoreLinksProvesNothing(t *testing.T) {
 	}
 }
 
+// TestAFreshHeartbeatWithMoreLinksIsNotFresh: the server's own heartbeat,
+// touched just now, with two more links made to it, is not a fresh
+// heartbeat: with its owner gone, the capture is interrupted.
+func TestAFreshHeartbeatWithMoreLinksIsNotFresh(t *testing.T) {
+	s, d, _, r := crashedIntent(t)
+	ser, _ := d.root.OpenRoot("adhoc")
+	defer func() { _ = ser.Close() }()
+	hb := heartbeatName(r.id, "run")
+	for _, l := range []string{"link-a", "link-b"} {
+		if err := ser.Link(hb, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := s.clock()
+	if err := ser.Chtimes(hb, now, now); err != nil {
+		t.Fatal(err)
+	}
+	s.ownerAlive = func(intent) bool { return false }
+	notes := recoverNow(t, s, d)
+	if m := manifestFor(t, d, "adhoc", r.id, "run"); m.Outcome != captureInterrupted {
+		t.Fatalf("outcome %q (notes %q)", m.Outcome, notes)
+	}
+}
+
 // TestAnUnknownManifestLinkThatWasNotMadeRollsBack: when the retry finds
 // nothing at the manifest name, the capture is rolled back to a failure.
 func TestAnUnknownManifestLinkThatWasNotMadeRollsBack(t *testing.T) {

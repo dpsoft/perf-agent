@@ -507,7 +507,7 @@ func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (
 	}
 	var id fileIdentity
 	if fi, serr := f.Stat(); serr == nil {
-		id = identityOf(name, fi)
+		id = identityOfGen(name, fi, fileGen(f))
 		id.SHA256, serr = hashFile(f)
 		if err == nil {
 			err = serr
@@ -755,7 +755,7 @@ func (t *captureTxn) validateOne(out, final string) (fileIdentity, error) {
 	if after, err := f.Stat(); err != nil || after.Size() != fi.Size() {
 		return fileIdentity{}, capture.Errorf(capture.CodePerfAgentFailed, "", "output %s changed while it was validated", out)
 	}
-	id := identityOf(final, fi)
+	id := identityOfGen(final, fi, fileGen(f))
 	id.Staged, id.SHA256 = out, sum
 	return id, nil
 }
@@ -1338,7 +1338,7 @@ func (t *captureTxn) manifestAtName() (int, error) {
 // sameFiles reports whether a manifest's files are the recorded ones.
 func sameFiles(got, want []fileIdentity) bool {
 	return slices.EqualFunc(got, want, func(a, b fileIdentity) bool {
-		return a.Name == b.Name && a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size && a.SHA256 == b.SHA256
+		return a.Name == b.Name && a.Dev == b.Dev && a.Ino == b.Ino && a.Size == b.Size && a.SHA256 == b.SHA256 && a.Gen == b.Gen
 	})
 }
 
@@ -1453,7 +1453,7 @@ func (s *Server) writeFailure(d *captureDir, series string, id int, label string
 // identity.
 func readIntent(ser *os.Root, name string) (intent, fileIdentity, error) {
 	var in intent
-	b, fi, err := readSmall(ser, name, maxManifestBytes)
+	b, fi, gen, err := readSmall(ser, name, maxManifestBytes)
 	if err == nil {
 		err = json.Unmarshal(b, &in)
 	}
@@ -1463,7 +1463,7 @@ func readIntent(ser *os.Root, name string) (intent, fileIdentity, error) {
 	if err := in.check(name); err != nil {
 		return intent{}, fileIdentity{}, fmt.Errorf("intent %s: %w", name, err)
 	}
-	id := identityOf(name, fi)
+	id := identityOfGen(name, fi, gen)
 	sum := sha256.Sum256(b)
 	id.SHA256 = hex.EncodeToString(sum[:])
 	return in, id, nil

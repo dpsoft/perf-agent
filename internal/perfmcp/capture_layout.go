@@ -136,7 +136,7 @@ func (s *Server) claimOwner(d *captureDir) *capture.Error {
 			return d.writeError(err)
 		}
 	}
-	b, _, err := readSmall(d.root, ownerFile, maxSmallFile)
+	b, _, _, err := readSmall(d.root, ownerFile, maxSmallFile)
 	var rec ownerRecord
 	if err == nil {
 		err = json.Unmarshal(b, &rec)
@@ -365,7 +365,7 @@ func (s *Server) nextID(ser *os.Root) (int, error) {
 // that cannot be read is a disk failure; one this server did not write is
 // refused with the advice to move it away.
 func readSeq(ser *os.Root) (int, error) {
-	b, _, err := readSmall(ser, seqFile, maxSmallFile)
+	b, _, _, err := readSmall(ser, seqFile, maxSmallFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}

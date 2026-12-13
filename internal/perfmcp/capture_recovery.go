@@ -80,7 +80,10 @@ func (t *captureTxn) ownerState() ownerState {
 			// A heartbeat dated more than the bound ahead (a clock that
 			// jumped back) is as stale as one that old.
 			age := t.s.clock().Sub(fi.ModTime())
-			fresh = st.dev == hb.Dev && st.ino == hb.Ino && age < staleAfter && age > -staleAfter
+			// More links than the heartbeat and its temporary prove nothing,
+			// as for a token proof.
+			fresh = st.dev == hb.Dev && st.ino == hb.Ino && st.nlink >= 1 && st.nlink <= 2 &&
+				age < staleAfter && age > -staleAfter
 		}
 	}
 	alive := t.s.ownerIsAlive(t.in)
@@ -300,14 +303,14 @@ const interruptedNote = "the server running this capture ended before it finishe
 // whose contents pass ours: bytes carrying in's owner token, which only
 // this server wrote. ok is false otherwise.
 func proveByToken(ser *os.Root, name string, in intent, limit int64, ours func([]byte) bool) (fileIdentity, bool) {
-	b, fi, err := readSmall(ser, name, limit)
+	b, fi, gen, err := readSmall(ser, name, limit)
 	if err != nil || in.Token == "" {
 		return fileIdentity{}, false
 	}
 	if st, _ := statOf(fi); st.nlink < 1 || st.nlink > 2 || !ours(b) {
 		return fileIdentity{}, false
 	}
-	id := identityOf(name, fi)
+	id := identityOfGen(name, fi, gen)
 	sum := sha256.Sum256(b)
 	id.SHA256 = hex.EncodeToString(sum[:])
 	return id, true
@@ -377,8 +380,8 @@ func (t *captureTxn) proveQuarantined(root *os.Root, name string) (fileIdentity,
 		cands = append(cands, *t.in.Heartbeat)
 	}
 	cands = append(cands, t.self)
-	if b, fi, err := readSmall(t.ser, manifestName(t.id, t.in.Label), maxManifestBytes); err == nil {
-		id := identityOf(name, fi)
+	if b, fi, gen, err := readSmall(t.ser, manifestName(t.id, t.in.Label), maxManifestBytes); err == nil {
+		id := identityOfGen(name, fi, gen)
 		sum := sha256.Sum256(b)
 		id.SHA256 = hex.EncodeToString(sum[:])
 		cands = append(cands, id)

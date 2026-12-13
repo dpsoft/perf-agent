@@ -112,14 +112,16 @@ var listenNames = map[string][]string{
 // gitFile are the files allowed to import os/exec, each held to its
 // execRules: capture's process starts and the offline git probe.
 // launchFile is the one file allowed syscall.Exec and, for two prctl
-// options, syscall.RawSyscall. No file under shellFreeDir names a shell,
-// sudo or pkexec in a string.
+// options, syscall.RawSyscall. genFile is the one file allowed
+// syscall.Syscall, for FS_IOC_GETVERSION only. No file under shellFreeDir
+// names a shell, sudo or pkexec in a string.
 const (
 	listenFile   = "internal/livehttp/listen.go"
 	commandFile  = "internal/capture/exec_linux.go"
 	gitFile      = "internal/sourceroot/git.go"
 	launchFile   = "internal/capture/launch_linux.go"
 	attachFile   = "internal/capture/internal_linux.go"
+	genFile      = "internal/perfmcp/capture_gen_linux.go"
 	shellFreeDir = "internal/capture/"
 )
 
@@ -131,6 +133,7 @@ type allowedFiles struct {
 	listen  string
 	exec    map[string]execRule
 	launch  string
+	ioctl   string
 	noShell string
 	// helpers are the process-start helpers, by name, with their
 	// reviewed callers.
@@ -274,6 +277,8 @@ type scanned struct {
 	// seen in the launch file, in source order.
 	commands map[string][]string
 	launches []string
+	// ioctls are the allowed ioctl calls seen in the generation file.
+	ioctls []string
 	// helpers are the reviewed helper calls seen, as "fn: helper(arg0, …)".
 	helpers []string
 }
@@ -446,6 +451,9 @@ func (s *scanner) check(u typeUnit) {
 		}
 		if name == s.allow.launch {
 			s.launchCalls(f, info, pkg, u.files[i], seen)
+		}
+		if name == s.allow.ioctl {
+			s.ioctlCalls(f, info, pkg, u.files[i], seen)
 		}
 	}
 	for _, helper := range slices.Sorted(maps.Keys(s.allow.helpers)) {
@@ -819,6 +827,43 @@ func (s *scanner) launchCalls(f *ast.File, info *types.Info, pkg *types.Package,
 	})
 }
 
+// getversionValue is FS_IOC_GETVERSION, _IOR('v', 1, long), on the 64-bit
+// targets the scan type-checks.
+const getversionValue = "2148038145"
+
+// ioctlCalls finds, in f, the first Syscall(syscall.SYS_IOCTL, fd,
+// fsIocGetversion, …) and marks it allowed. Its request must be the
+// package-level constant fsIocGetversion of f, of FS_IOC_GETVERSION's
+// value; any other request is a finding.
+func (s *scanner) ioctlCalls(f *ast.File, info *types.Info, pkg *types.Package, file string, seen map[string]bool) {
+	const desc = "syscall.Syscall(SYS_IOCTL, fsIocGetversion)"
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := pkgSelector(info, call.Fun, "syscall")
+		if !ok || sel.Sel.Name != "Syscall" || len(call.Args) != 4 || !isConst(info, call.Args[0], "syscall", "SYS_IOCTL") || seen[desc] {
+			return true
+		}
+		req, ok := call.Args[2].(*ast.Ident)
+		if !ok || req.Name != "fsIocGetversion" {
+			return true
+		}
+		c, ok := info.Uses[req].(*types.Const)
+		if !ok || c.Parent() != pkg.Scope() || s.fset.Position(c.Pos()).Filename != file || c.Val().ExactString() != getversionValue {
+			s.report(call, "%s is not the package-level constant %s (FS_IOC_GETVERSION) of %s", req.Name, getversionValue, s.display(file))
+			return true
+		}
+		s.allowed[sel] = true
+		seen[desc] = true
+		if !slices.Contains(s.out.ioctls, desc) {
+			s.out.ioctls = append(s.out.ioctls, desc)
+		}
+		return true
+	})
+}
+
 // isConst reports whether e denotes the constant name of the package with
 // import path p.
 func isConst(info *types.Info, e ast.Expr, p, name string) bool {
@@ -1160,11 +1205,14 @@ func TestNoClientNetworkingInTheServer(t *testing.T) {
 		return file
 	}
 	got := scanNetworking(t, files, listed.units, display, allowedFiles{
-		listen: listenFile, exec: execRules, launch: launchFile, noShell: shellFreeDir,
+		listen: listenFile, exec: execRules, launch: launchFile, ioctl: genFile, noShell: shellFreeDir,
 		helpers: helperRules, covered: listed.covered(),
 	})
 	for _, f := range got.findings {
 		t.Error(f)
+	}
+	if want := []string{"syscall.Syscall(SYS_IOCTL, fsIocGetversion)"}; !slices.Equal(got.ioctls, want) {
+		t.Errorf("ioctl calls in %s = %v, want exactly %v", genFile, got.ioctls, want)
 	}
 	// The one listening call, each os/exec import, the reviewed process
 	// starts and the launcher's three system calls are found, so the scan

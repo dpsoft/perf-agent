@@ -145,7 +145,7 @@ func protectedManifests(ser *os.Root, names []string) ([]manifest, error) {
 		if _, _, kind, ok := parseName(n); !ok || kind != kindManifest {
 			continue
 		}
-		b, _, err := readSmall(ser, n, maxManifestBytes)
+		b, _, _, err := readSmall(ser, n, maxManifestBytes)
 		if _, isIO := errors.AsType[*fs.PathError](err); isIO && !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("manifest %s: %w", n, err)
 		}
@@ -646,7 +646,7 @@ func (r *retention) markedBy(h *held, n string) {
 // manifest name an eviction marker stands for), as readManifest checks it,
 // and takes its identity from the bytes read.
 func readHeld(ser *os.Root, series, name, as string) (*held, bool) {
-	b, fi, err := readSmall(ser, name, maxManifestBytes)
+	b, fi, gen, err := readSmall(ser, name, maxManifestBytes)
 	if err != nil {
 		return nil, false
 	}
@@ -654,7 +654,7 @@ func readHeld(ser *os.Root, series, name, as string) (*held, bool) {
 	if json.Unmarshal(b, &m) != nil || checkManifest(m, as) != nil || m.Series != series {
 		return nil, false
 	}
-	self := identityOf(name, fi)
+	self := identityOfGen(name, fi, gen)
 	sum := sha256.Sum256(b)
 	self.SHA256 = hex.EncodeToString(sum[:])
 	written := m.Start

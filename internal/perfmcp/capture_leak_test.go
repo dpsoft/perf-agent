@@ -148,7 +148,7 @@ func (e *jobEnv) tokens() []string {
 	var toks []string
 	names, _ := readDirNames(ser, ".")
 	for _, n := range names {
-		b, _, err := readSmall(ser, n, maxManifestBytes)
+		b, _, _, err := readSmall(ser, n, maxManifestBytes)
 		if err != nil {
 			continue
 		}

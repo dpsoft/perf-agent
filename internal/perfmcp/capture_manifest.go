@@ -80,6 +80,9 @@ type fileIdentity struct {
 	Ino    uint64 `json:"ino,string"`
 	Size   int64  `json:"size,string"`
 	SHA256 string `json:"sha256,omitzero"`
+	// Gen is the inode generation when the filesystem reports one: a
+	// device and inode number can name a later file, a generation cannot.
+	Gen uint32 `json:"gen,omitzero"`
 }
 
 // statInfo is what the protocol reads of a file's stat. The fields are
@@ -100,6 +103,14 @@ func statOf(fi fs.FileInfo) (statInfo, bool) {
 func identityOf(name string, fi fs.FileInfo) fileIdentity {
 	st, _ := statOf(fi)
 	return fileIdentity{Name: name, Dev: st.dev, Ino: st.ino, Size: fi.Size()}
+}
+
+// identityOfGen is identityOf with the inode generation read from the
+// open file fi came from.
+func identityOfGen(name string, fi fs.FileInfo, gen uint32) fileIdentity {
+	id := identityOf(name, fi)
+	id.Gen = gen
+	return id
 }
 
 // identify is name's identity inside root as Lstat sees it.
@@ -173,20 +184,20 @@ type manifest struct {
 // readSmall reads name inside root, refusing a symbolic link, anything but
 // a regular file, and a file over limit bytes. The file is opened after
 // Lstat and must be the same file, so a link swapped in between is seen.
-func readSmall(root *os.Root, name string, limit int64) ([]byte, fs.FileInfo, error) {
+func readSmall(root *os.Root, name string, limit int64) ([]byte, fs.FileInfo, uint32, error) {
 	f, fi, err := openNoFollow(root, name)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	defer func() { _ = f.Close() }()
 	if fi.Size() > limit {
-		return nil, nil, fmt.Errorf("%s is %d bytes, over %d", name, fi.Size(), limit)
+		return nil, nil, 0, fmt.Errorf("%s is %d bytes, over %d", name, fi.Size(), limit)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err == nil && int64(len(b)) > limit {
 		err = fmt.Errorf("%s is over %d bytes", name, limit)
 	}
-	return b, fi, err
+	return b, fi, fileGen(f), err
 }
 
 // errNotRegular is a name that is a symbolic link or not a regular file.
@@ -222,7 +233,7 @@ func openNoFollow(root *os.Root, name string) (*os.File, fs.FileInfo, error) {
 // 1 MiB, and valid for that name (see checkManifest).
 func readManifest(ser *os.Root, name string) (manifest, error) {
 	var m manifest
-	b, _, err := readSmall(ser, name, maxManifestBytes)
+	b, _, _, err := readSmall(ser, name, maxManifestBytes)
 	if err == nil {
 		err = json.Unmarshal(b, &m)
 	}
@@ -312,7 +323,9 @@ func cmpOrErr(why string, err error) string {
 // two links (a capture file's staging and final names), and want's size
 // and SHA-256. The contents are what prove the file: an inode number can
 // be reused, and this server's own links, renames and heartbeats change
-// the file's ctime. An identity with no digest is never matched.
+// the file's ctime. Where the identity has an inode generation, a file of
+// another generation is a later one, however alike. An identity with no
+// digest is never matched.
 func matches(root *os.Root, name string, want fileIdentity) (why string, err error) {
 	fi, why, err := statMatches(root, name, want)
 	if err != nil || why != "" {
@@ -358,9 +371,15 @@ func statWhy(fi fs.FileInfo, want fileIdentity) string {
 	return ""
 }
 
-// contentsMatch says why the open file's contents are not the recorded
-// ones, "" when they are.
+// contentsMatch says why the open file is not the recorded one by what
+// only an open file shows, "" when it is: its inode generation, where
+// both it and the record have one, and its SHA-256.
 func contentsMatch(f *os.File, want fileIdentity) (string, error) {
+	if want.Gen != 0 {
+		if g := fileGen(f); g != 0 && g != want.Gen {
+			return "a later file under the recorded inode number", nil
+		}
+	}
 	sum, err := hashFile(f)
 	if err != nil {
 		return "", err

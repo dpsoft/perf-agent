@@ -20,16 +20,16 @@ STUB=$1 OUT=$2 N=$3 LAUNCHES=$4 LINGER=$5 WAVES=${6:-1} RECYCLE=${7:-0} TOTAL=${
 run_one() { # wave slot k
 	base="$OUT/w$1-$2-$3"
 	# The stub lingers until LINGER_MS or EOF on stdin, so its stdin is a fifo
-	# fed by a sleep that outlasts the linger, killed once the stub exits.
+	# this shell itself holds open (read-write, so opening never blocks) for
+	# as long as the stub runs: no helper process, nothing to kill.
 	mkfifo "$base.fifo"
-	sleep $((LINGER / 1000 + 5)) >"$base.fifo" &
-	feeder=$!
+	exec 3<>"$base.fifo"
 	# Start before the launch, end as soon as the stub exits: a stub still
 	# running has a .t0 and no .t.
 	date +%s%N >"$base.t0"
 	"$STUB" "$LAUNCHES" 20000 8 "$LINGER" <"$base.fifo" 2>"$base.log"
 	echo "$(cat "$base.t0") $(date +%s%N)" >"$base.t"
-	kill "$feeder" 2>/dev/null
+	exec 3>&-
 	rm -f "$base.fifo"
 }
 

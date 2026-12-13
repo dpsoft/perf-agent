@@ -131,3 +131,6 @@ test/debuginfod/sample/hello.debug
 # Local Go workspace (see BUILDING.md); never committed.
 go.work
 go.work.sum
+
+# Local design specs and plans; public design detail goes to issues
+docs/superpowers/

@@ -877,15 +877,17 @@ func (a *Agent) Start(ctx context.Context) error {
 	if a.config.EnableOffCPUProfile {
 		switch a.config.Unwind {
 		case "dwarf", "auto":
-			p, err := dwarfagent.NewOffCPUProfiler(
+			p, err := dwarfagent.NewOffCPUProfilerWithHooks(
 				hostPID,
 				a.config.SystemWide,
 				cpus,
 				a.config.Tags,
+				nil, // hooks
 				labels,
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				a.cleanup()
@@ -964,6 +966,9 @@ func (a *Agent) Start(ctx context.Context) error {
 			return fmt.Errorf("create PMU monitor: %w", err)
 		}
 		a.pmuMonitor = monitor
+		if a.followRoot != 0 {
+			monitor.SetFollowRoot(a.followRoot)
+		}
 		if a.config.SystemWide {
 			log.Println("PMU monitor enabled (system-wide)")
 		} else {

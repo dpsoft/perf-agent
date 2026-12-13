@@ -368,3 +368,42 @@ func TestGPUFollowerRemovedReleasesAndStaleAddedDoesNothing(t *testing.T) {
 	require.False(t, owned)
 	require.Equal(t, proctree.SignalGPUEager, f.Signal())
 }
+
+// fakeGPUInterp stands in for the GPU's interpreter Set.
+type fakeGPUInterp struct {
+	res   interp.EnrollResult
+	retry func(uint32, error)
+}
+
+func (f *fakeGPUInterp) Enroll(uint32, func(string, ...any)) bool { return f.res.Recognised }
+func (f *fakeGPUInterp) EnrollFenced(uint32, interp.Fence, func(string, ...any)) interp.EnrollResult {
+	return f.res
+}
+func (f *fakeGPUInterp) Detach(uint32, func(string, ...any))       {}
+func (f *fakeGPUInterp) LogCounters(bool, func(string, ...any))    {}
+func (f *fakeGPUInterp) Close() error                              { return nil }
+func (f *fakeGPUInterp) SetRetryFailureHook(fn func(uint32, error)) { f.retry = fn }
+
+// A GPU interpreter failure is reported once on each channel: the first
+// attempt's error through the registrar, a retry's through the Set's hook;
+// a stale result is not a failure, and none of them fails native CFI.
+func TestGPUInterpreterFailuresAreCountedOncePerChannel(t *testing.T) {
+	fake := &fakeGPUInterp{res: interp.EnrollResult{Recognised: true, Err: errStaleOwner}}
+	r := &ehmapsRegistrar{interp: fake}
+	fails := 0
+	r.setInterpFailure(func() { fails++ })
+
+	res := r.enrolInterp(7, interp.OpenFence)
+	require.Equal(t, 1, fails, "a first-attempt interpreter error was not counted")
+	n, err := fencedOutcome(3, res, true)
+	require.NoError(t, err, "a language-only failure failed native CFI registration")
+	require.Equal(t, 3, n)
+
+	require.NotNil(t, fake.retry, "the Set's retry-failure hook was not wired")
+	fake.retry(7, errStaleOwner)
+	require.Equal(t, 2, fails, "a retry failure was not counted")
+
+	fake.res = interp.EnrollResult{Recognised: true, Stale: true}
+	r.enrolInterp(7, interp.OpenFence)
+	require.Equal(t, 2, fails, "a stale enrolment was counted as a failure")
+}

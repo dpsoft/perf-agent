@@ -83,7 +83,10 @@ type ehmapsRegistrar struct {
 	// Nil is usable: every method on a nil *interp.Set is a no-op, so a build
 	// with no modules registered, or a kernel that refused the handoff, needs
 	// no branch here.
-	interp *interp.Set
+	interp gpuInterp
+	// interpFail, in follow mode, counts a real interpreter failure of a
+	// first attempt; the Set's retry hook counts a later one.
+	interpFail func()
 	// interpEnrolled records whether any module ever recognised a producer, so
 	// Close can tell "this workload had no interpreter in it" from "it had one
 	// and the walk found nothing" -- which are the same row of zeroes
@@ -96,6 +99,41 @@ type ehmapsRegistrar struct {
 // offcpu_dwarf use, and the store/tracker pair is constructed exactly as
 // dwarfagent.newSession constructs it. The caller owns the maps; neither the
 // store nor the tracker closes them.
+// gpuInterp is the part of *interp.Set the registrar drives. Every method on
+// a nil *interp.Set is a no-op, so a Set that failed to attach still fits.
+type gpuInterp interface {
+	Enroll(pid uint32, logf func(string, ...any)) bool
+	EnrollFenced(pid uint32, fence interp.Fence, logf func(string, ...any)) interp.EnrollResult
+	Detach(pid uint32, logf func(string, ...any))
+	LogCounters(enrolled bool, logf func(string, ...any))
+	Close() error
+	SetRetryFailureHook(fn func(pid uint32, err error))
+}
+
+// setInterpFailure routes interpreter failures to fail, once per failure:
+// a first attempt's error from enrolInterp, and a retry's from the Set's
+// hook. Stale results are filtered before either.
+func (r *ehmapsRegistrar) setInterpFailure(fail func()) {
+	r.interpFail = fail
+	r.interp.SetRetryFailureHook(func(uint32, error) { fail() })
+}
+
+// enrolInterp offers pid to the interpreter modules behind fence. A real
+// first-attempt error is counted as an interpreter failure; it never fails
+// the native CFI registration.
+func (r *ehmapsRegistrar) enrolInterp(pid uint32, fence interp.Fence) interp.EnrollResult {
+	res := r.interp.EnrollFenced(pid, fence, func(format string, args ...any) {
+		log.Printf("gpuprobe: "+format, args...)
+	})
+	if res.Recognised {
+		r.interpEnrolled.Store(true)
+	}
+	if res.Err != nil && r.interpFail != nil {
+		r.interpFail()
+	}
+	return res
+}
+
 func newEhmapsRegistrar(objs *gpuusdtObjects) *ehmapsRegistrar {
 	store := ehmaps.NewTableStore(
 		objs.CfiRules, objs.CfiLengths,
@@ -188,12 +226,7 @@ func (r *ehmapsRegistrar) RegisterFenced(pid uint32, e proctree.Epoch, owners *p
 		return 0, errStaleOwner
 	}
 	fence := func(publish func() error) (bool, error) { return owners.Fenced(pid, e, publish) }
-	res := r.interp.EnrollFenced(pid, fence, func(format string, args ...any) {
-		log.Printf("gpuprobe: "+format, args...)
-	})
-	if res.Recognised {
-		r.interpEnrolled.Store(true)
-	}
+	res := r.enrolInterp(pid, fence)
 	owned, _ := owners.Fenced(pid, e, func() error { return nil })
 	return fencedOutcome(p.Binaries(), res, owned)
 }

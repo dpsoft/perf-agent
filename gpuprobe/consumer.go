@@ -1853,6 +1853,9 @@ func Attach(cfg Config) (c *Consumer, err error) {
 		// subscribed here, before the agent's single tracker Run.
 		owners := proctree.NewOwners(cfg.Follow.Current)
 		c.unwind.setOwners(owners, func() { cfg.Follow.CountFailure(proctree.SignalGPUEager) })
+		if er, ok := c.unwind.reg.(*ehmapsRegistrar); ok {
+			er.setInterpFailure(func() { cfg.Follow.CountFailure(proctree.SignalInterp) })
+		}
 		shims, serr := followedShims(cfg)
 		if serr != nil {
 			err = serr

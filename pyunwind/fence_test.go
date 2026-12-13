@@ -145,3 +145,45 @@ func TestTwoSessionsShareTheRegistry(t *testing.T) {
 		t.Fatal("detaching one session removed the other's resolver")
 	}
 }
+
+// A stale candidate ends the enrolment: ownership is already lost, so no
+// later CPython image is tried and nothing overwrites the stale reason.
+func TestStaleCandidateEndsTheEnrolment(t *testing.T) {
+	defer func(f, g, h any) {
+		findInterpreters = f.(func(uint32) ([]Interpreter, error))
+		tableIDForMapping = g.(func(uint32, string) (uint64, error))
+		attachProcess = h.(func(uint32, string, uint64, *BPFMaps, interp.Fence) (Result, error))
+	}(findInterpreters, tableIDForMapping, attachProcess)
+
+	findInterpreters = func(uint32) ([]Interpreter, error) {
+		return []Interpreter{{Path: "/a/libpython3.12.so"}, {Path: "/b/libpython3.12.so"}}, nil
+	}
+	tableIDForMapping = func(_ uint32, path string) (uint64, error) {
+		if path == "/b/libpython3.12.so" {
+			return 0, errors.New("not mapped any more")
+		}
+		return 1, nil
+	}
+	triedB := false
+	attachProcess = func(_ uint32, path string, _ uint64, _ *BPFMaps, _ interp.Fence) (Result, error) {
+		if path == "/b/libpython3.12.so" {
+			triedB = true
+			return Result{Refused: "no thread holds state", Reason: ErrNoThreadHasState}, nil
+		}
+		return Result{Refused: "owner changed during enrolment", Reason: interp.ErrStale}, nil
+	}
+
+	_, found, res, err := EnrollTarget(7, &BPFMaps{}, interp.OpenFence)
+	if err != nil || !found || !errors.Is(res.Reason, interp.ErrStale) {
+		t.Fatalf("EnrollTarget = found %v res %+v err %v, want the stale result", found, res, err)
+	}
+	if triedB {
+		t.Fatal("a later candidate was tried after ownership was lost")
+	}
+
+	m := Module().(*module)
+	m.maps = &BPFMaps{PyProcs: &ebpf.Map{}}
+	if _, ok, err := m.Enroll(7, interp.OpenFence); !ok || !errors.Is(err, interp.ErrStale) {
+		t.Fatalf("module.Enroll = ok %v err %v, want ErrStale", ok, err)
+	}
+}

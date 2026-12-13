@@ -439,8 +439,15 @@ const (
 // Returns found == false, with no error, for a process that maps no CPython
 // image at all -- which is nearly every process on a machine, and is not
 // worth an error value.
+// Test seams for EnrollTarget's candidate loop.
+var (
+	findInterpreters  = FindInterpreters
+	tableIDForMapping = TableIDForMapping
+	attachProcess     = AttachProcess
+)
+
 func EnrollTarget(pid uint32, m *BPFMaps, fence interp.Fence) (libPath string, found bool, res Result, err error) {
-	interps, ferr := FindInterpreters(pid)
+	interps, ferr := findInterpreters(pid)
 	if ferr != nil {
 		if errors.Is(ferr, ErrNoInterpreterMapped) {
 			return "", false, Result{}, nil
@@ -451,7 +458,7 @@ func EnrollTarget(pid uint32, m *BPFMaps, fence interp.Fence) (libPath string, f
 	var lastRes Result
 	var lastPath string
 	for _, in := range interps {
-		tableID, terr := TableIDForMapping(pid, in.Path)
+		tableID, terr := tableIDForMapping(pid, in.Path)
 		if terr != nil {
 			// This image cannot be keyed the way the CFI tables key it, so a
 			// range installed for it would sit under a table_id no PC
@@ -459,7 +466,12 @@ func EnrollTarget(pid uint32, m *BPFMaps, fence interp.Fence) (libPath string, f
 			lastPath, lastRes = in.Path, refuseWith(in.Version, terr)
 			continue
 		}
-		r, aerr := AttachProcess(pid, in.Path, tableID, m, fence)
+		r, aerr := attachProcess(pid, in.Path, tableID, m, fence)
+		if errors.Is(r.Reason, interp.ErrStale) || errors.Is(aerr, interp.ErrStale) {
+			// The process changed owner: no later image is tried, and
+			// nothing may overwrite this result.
+			return in.Path, true, r, aerr
+		}
 		if aerr != nil {
 			lastPath, lastRes = in.Path, r
 			continue

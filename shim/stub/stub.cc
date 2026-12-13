@@ -226,6 +226,21 @@ void stub_health_check(bool force) {
     gpu_health_v1_emit(&r, 1, g_stub_health_seq++);
     g_stub_health_gate.delivered(c, now_ms);
 }
+
+// Sleeps us microseconds; a granted stub wakes at least once a second to
+// check its health, so a long launch period cannot delay a snapshot.
+void stub_sleep_us(unsigned us) {
+    if (!g_stub_health_on) {
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+        return;
+    }
+    while (us > 0) {
+        const unsigned slice = us > 1000000u ? 1000000u : us;
+        std::this_thread::sleep_for(std::chrono::microseconds(slice));
+        us -= slice;
+        stub_health_check(false);
+    }
+}
 }  // namespace
 
 // Default visibility: this is the one symbol libperfagent-gpu-stub.so must
@@ -489,7 +504,7 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
             stub_health_check(false);
         }
 
-        if (period_us) std::this_thread::sleep_for(std::chrono::microseconds(period_us));
+        if (period_us) stub_sleep_us(period_us);
     }
 
     lb.flush();

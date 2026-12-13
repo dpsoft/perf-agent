@@ -5,6 +5,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -251,4 +253,39 @@ func TestQuotaServesOnlyAfterStart(t *testing.T) {
 	assert.Zero(t, q.ledger.Snapshot(time.Now(), time.Minute).Live, "a request was decided before the barrier lifted")
 	q.start()
 	assert.Equal(t, "G", c.reply(t))
+}
+
+// A granted stub with a 3 s launch period still checks its health at least
+// once a second, so a collector that replaced another between two launches
+// gets a snapshot within the refresh window rather than at the next launch.
+func TestGrantedStubChecksHealthAtLeastEverySecond(t *testing.T) {
+	stub := buildStub(t)
+	dev, ino, err := enrollShimIdentity(stub)
+	require.NoError(t, err)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: grantAddressFor(dev, ino), Net: "unix"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 8)
+			_, _ = c.Read(buf)
+			_, _ = c.Write([]byte{'G'})
+			_ = c.Close()
+		}
+	}()
+
+	cmd := exec.Command(stub, "2", "3000000", "8", "0")
+	cmd.Env = append(os.Environ(), "PERFAGENT_GPU_ACTIVATION=grant", "PERFAGENT_GPU_ENROLL_TIMEOUT_MS=500")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	require.Contains(t, string(out), "grant=granted")
+	m := regexp.MustCompile(`health_checks=(\d+)`).FindSubmatch(out)
+	require.NotNil(t, m, "%s", out)
+	n, err := strconv.Atoi(string(m[1]))
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, n, 6, "about 6 s of run must see at least 6 health checks; got %d", n)
 }

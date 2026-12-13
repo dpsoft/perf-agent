@@ -485,7 +485,7 @@ test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc
 	$(CXX) -std=c++17 -Wall -Werror -I core -o /tmp/pctier_test core/pctier_test.cc && /tmp/pctier_test
 	$(CXX) -std=c++17 -Wall -Werror -I core -o /tmp/nvperfpin_test core/nvperfpin_test.cc && /tmp/nvperfpin_test
 	$(CXX) -std=c++17 -pthread -I core -o /tmp/enroll_test core/enroll_test.cc core/enroll.cc && /tmp/enroll_test
-	$(CXX) -std=c++17 -Wall -Werror -I core -o /tmp/health_test core/health_test.cc && /tmp/health_test
+	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/health_test core/health_test.cc && /tmp/health_test
 	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/activation_test core/activation_test.cc core/activation.cc core/enroll.cc && /tmp/activation_test
 	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/cubin_test core/cubin_test.cc core/cubin.cc core/enroll.cc && /tmp/cubin_test
 	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/cubinqueue_test core/cubinqueue_test.cc core/cubinqueue.cc && /tmp/cubinqueue_test
@@ -512,7 +512,9 @@ test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc
 # increments a plain `long` under the guard, which comes out right on most runs
 # even with the exclusion removed. Only the sanitizer proves the guard actually
 # excludes -- and the guard is the whole of issue #99's fix.
-test-tsan: core/batch_test.cc core/batch.cc core/batch.h core/sampler_test.cc core/sampler.cc core/sampler.h core/cubinqueue_test.cc core/cubinqueue.cc core/cubinqueue.h core/callguard_test.cc core/callguard.h
+test-tsan: core/health_test.cc core/health.h core/batch_test.cc core/batch.cc core/batch.h core/sampler_test.cc core/sampler.cc core/sampler.h core/cubinqueue_test.cc core/cubinqueue.cc core/cubinqueue.h core/callguard_test.cc core/callguard.h
+	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \
+		-o /tmp/health_test_tsan core/health_test.cc && /tmp/health_test_tsan
 	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \
 		-o /tmp/batch_test_tsan core/batch_test.cc core/batch.cc && /tmp/batch_test_tsan
 	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \

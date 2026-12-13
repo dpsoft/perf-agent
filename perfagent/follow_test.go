@@ -3,6 +3,7 @@ package perfagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -39,6 +40,7 @@ func (e *events) index(s string) int { return slices.Index(e.list(), s) }
 type fakeControl struct {
 	ev        *events
 	freezeErr error
+	cfiFails  uint64
 	runs      int
 	closes    int
 	mu        sync.Mutex
@@ -58,7 +60,14 @@ func (f *fakeControl) Close() error {
 	f.ev.add("follow.Close")
 	return nil
 }
-func (f *fakeControl) Report() proctree.Report { return proctree.Report{} }
+func (f *fakeControl) Report() proctree.Report {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return proctree.Report{Failures: map[proctree.Signal]uint64{proctree.SignalCFI: f.cfiFails}}
+}
+
+// countFailure is what a profiler's late CFI build does through the tracker.
+func (f *fakeControl) countFailure() { f.mu.Lock(); f.cfiFails++; f.mu.Unlock() }
 
 // slowProfiler is a cpu/off-CPU profiler whose collection takes a while.
 type slowProfiler struct {
@@ -250,6 +259,53 @@ func TestFollowReportSumsUnwindTableStats(t *testing.T) {
 	defer func(w io.Writer, f int) { log.SetOutput(w); log.SetFlags(f) }(log.Writer(), log.Flags())
 	log.SetOutput(&buf)
 	log.SetFlags(0)
-	a.logFollowReport()
+	a.logFollowReport(0, []any{a.cpuProfiler, a.offcpuProfiler})
 	require.Contains(t, buf.String(), "follow: unwind tables: 4 poisoned commit(s), 2 leaked lease(s)")
+}
+
+// closingProfiler finishes an outstanding build in Close, the way a DWARF
+// session joins its CFI worker, and that build counts a failure.
+type closingProfiler struct {
+	slowProfiler
+	ctl *fakeControl
+}
+
+func (p *closingProfiler) Close() { p.ctl.countFailure(); p.slowProfiler.Close() }
+
+// The report is printed after the profilers have joined their workers, so a
+// failure counted while a profiler closes is in it.
+func TestFollowReportIncludesFailuresCountedDuringProfilerClose(t *testing.T) {
+	ev := &events{}
+	ctl := &fakeControl{ev: ev}
+	a := followAgent(t, ctl, ev)
+	a.cpuProfiler = &closingProfiler{slowProfiler{name: "cpu", ev: ev}, ctl}
+	var buf strings.Builder
+	defer func(w io.Writer, f int) { log.SetOutput(w); log.SetFlags(f) }(log.Writer(), log.Flags())
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	require.NoError(t, a.Close())
+	require.Contains(t, buf.String(), "follow: failures: cfi=1 ")
+}
+
+type fakePMUPrinter struct{ calls []string }
+
+func (f *fakePMUPrinter) PrintMetrics(systemWide, perPID bool) {
+	f.calls = append(f.calls, fmt.Sprintf("plain %v %v", systemWide, perPID))
+}
+func (f *fakePMUPrinter) PrintMetricsRootFirst(root uint32) {
+	f.calls = append(f.calls, fmt.Sprintf("rootfirst %d", root))
+}
+
+// Follow mode prints PMU metrics with the root first; without it the
+// output is unchanged.
+func TestPMUConsoleOutputIsRootFirstInFollowMode(t *testing.T) {
+	a := &Agent{config: &Config{PID: 4000, FollowChildren: true}, followRoot: 4000}
+	p := &fakePMUPrinter{}
+	a.printPMU(p)
+	require.Equal(t, []string{"rootfirst 4000"}, p.calls)
+
+	a = &Agent{config: &Config{PID: 4000}}
+	p = &fakePMUPrinter{}
+	a.printPMU(p)
+	require.Equal(t, []string{"plain false false"}, p.calls)
 }

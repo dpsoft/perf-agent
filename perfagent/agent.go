@@ -112,12 +112,30 @@ type Agent struct {
 	followSrc          *proctree.Tracker
 	followCtl          followControl
 	followFreezeErrors uint64
+	followRoot         uint32 // the followed root's host PID
 
 	// gpuStop is the GPU profiler's Stop, set when GPU profiling runs.
 	gpuStop func()
 
 	mu      sync.Mutex
 	started bool
+}
+
+// pmuPrinter is the console output of the PMU monitor.
+type pmuPrinter interface {
+	PrintMetrics(systemWide, perPID bool)
+	PrintMetricsRootFirst(root uint32)
+}
+
+// printPMU prints PMU metrics to the console. In follow mode the root comes
+// first and its descendants after it in PID order; otherwise the output is
+// the targeted or system-wide one.
+func (a *Agent) printPMU(p pmuPrinter) {
+	if a.config.FollowChildren && a.followRoot != 0 {
+		p.PrintMetricsRootFirst(a.followRoot)
+		return
+	}
+	p.PrintMetrics(a.config.SystemWide, a.config.PerPID)
 }
 
 // unwindTableStatser is a profiler that keeps per-process unwind tables.
@@ -171,6 +189,7 @@ func (a *Agent) startFollowing(hostPID int) error {
 		return fmt.Errorf("resolve target pid: %w", err)
 	}
 	a.followSrc, a.followCtl = h.src, h.ctl
+	a.followRoot = uint32(hostPID) //nolint:gosec // a resolved host PID
 	if a.followCtl != nil {
 		r := a.followCtl.Report()
 		log.Printf("follow: bootstrap done (%d processes, %d passes)", r.FollowedTotal, r.BootstrapPasses)
@@ -204,17 +223,18 @@ func (a *Agent) stopGPU() {
 
 // logFollowReport prints the follow report, with the GPU's not-followed
 // count when GPU profiling ran.
-func (a *Agent) logFollowReport() {
+//
+// It runs after the profilers have closed, which joins their CFI and
+// interpreter workers, so failures those workers count late are in it.
+// gpuNotFollowed is read while the GPU maps are still open; profs are the
+// profilers as they were before cleanup cleared them.
+func (a *Agent) logFollowReport(gpuNotFollowed uint64, profs []any) {
 	if a.followCtl == nil {
 		return
 	}
 	r := a.followCtl.Report()
-	if a.gpuProfiler != nil {
-		r.GPUNotFollowed = a.gpuProfiler.Stats().NotFollowed
-	}
-	// Read before the profilers close, so a lease leaked by their own
-	// Close is not in it.
-	for _, p := range []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler} {
+	r.GPUNotFollowed = gpuNotFollowed
+	for _, p := range profs {
 		if u, ok := p.(unwindTableStatser); ok {
 			st := u.UnwindTableStats()
 			r.PoisonedCommits += st.PoisonedCommits
@@ -1016,7 +1036,7 @@ func (a *Agent) Stop(ctx context.Context) error {
 			}
 		} else {
 			// Fall back to console output for backward compatibility
-			a.pmuMonitor.PrintMetrics(a.config.SystemWide, a.config.PerPID)
+			a.printPMU(a.pmuMonitor)
 		}
 	}
 
@@ -1306,7 +1326,11 @@ func (a *Agent) cleanup() {
 	a.freezeFollow()
 	a.logDebuginfodStats()
 	a.logGPUStats()
-	a.logFollowReport()
+	var gpuNotFollowed uint64
+	if a.gpuProfiler != nil {
+		gpuNotFollowed = a.gpuProfiler.Stats().NotFollowed
+	}
+	reportProfs := []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler}
 	if a.cpuProfiler != nil {
 		a.cpuProfiler.Close()
 		a.cpuProfiler = nil
@@ -1331,6 +1355,8 @@ func (a *Agent) cleanup() {
 		a.pmuMonitor.Close()
 		a.pmuMonitor = nil
 	}
+	// The profilers have joined their workers: the report is final.
+	a.logFollowReport(gpuNotFollowed, reportProfs)
 	// The tracker last among the capture objects: every profiler above
 	// loaded its followed map.
 	if a.followCtl != nil {

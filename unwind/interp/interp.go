@@ -651,6 +651,32 @@ func (s *Set) logInstalled(e *entry, pid uint32, r Range, logf func(string, ...a
 }
 
 // Detach drops a process from every attached module.
+// Retirer is a Module that can drop a process's walk state while keeping
+// what symbolizing its already-recorded frames needs.
+type Retirer interface {
+	Retire(pid uint32) error
+}
+
+// Retire is Detach for a process that exited: each module that can keeps its
+// symbols (a module without Retire is detached), so frames recorded before
+// the exit still resolve at collect. A PID changing hands runs Detach.
+func (s *Set) Retire(pid uint32, logf func(format string, args ...any)) {
+	if s == nil {
+		return
+	}
+	for _, e := range s.entries {
+		var err error
+		if r, ok := e.mod.(Retirer); ok {
+			err = r.Retire(pid)
+		} else {
+			err = e.mod.Detach(pid)
+		}
+		if err != nil {
+			logf("%s frames: pid %d: %v", e.mod.Name(), pid, err)
+		}
+	}
+}
+
 func (s *Set) Detach(pid uint32, logf func(format string, args ...any)) {
 	if s == nil {
 		return

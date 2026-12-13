@@ -249,3 +249,22 @@ func TestSupersededBuildIsRebuilt(t *testing.T) {
 		t.Fatal("a superseded build counted a failure")
 	}
 }
+
+// An exit retires a PID without dropping what collect-time symbolization
+// needs: Removed runs the retire, not the full detach a new owner runs.
+func TestRemovedRetiresWithoutTheFullDetach(t *testing.T) {
+	g := proctree.Gen{TGID: 7, StartNS: 100}
+	h := newHarness(t, g)
+	var retired atomic.Int32
+	h.f.retire = func(uint32) { retired.Add(1) }
+	if err := h.f.Added(proctree.Member{Gen: g}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.warmed.Load() == 1 })
+	if err := h.f.Removed(g); err != nil {
+		t.Fatal(err)
+	}
+	if retired.Load() != 1 || h.detached.Load() != 0 {
+		t.Fatalf("retired %d detached %d, want 1 and 0", retired.Load(), h.detached.Load())
+	}
+}

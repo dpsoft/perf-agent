@@ -52,6 +52,9 @@ type sessionFollower struct {
 	cfi    cfiTarget
 	warm   func(pid uint32)
 	detach func(pid uint32)
+	// retire is what an exit runs: detach without dropping collect-time
+	// symbolization state. Nil means detach.
+	retire func(pid uint32)
 	count  func(proctree.Signal)
 
 	mu     sync.Mutex // guards closed and sends on work
@@ -127,7 +130,11 @@ func (f *sessionFollower) Removed(g proctree.Gen) error {
 	}
 	cur, e, ok := f.owners.Current(g.TGID)
 	if ok && cur == g {
-		f.owners.Retire(g, e, f.detachFn(g.TGID))
+		fn := f.detach
+		if f.retire != nil {
+			fn = f.retire
+		}
+		f.owners.Retire(g, e, func() { fn(g.TGID) })
 	}
 	return nil
 }

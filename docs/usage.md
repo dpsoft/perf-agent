@@ -86,15 +86,15 @@ frames, GPU registration, labels) and GPU processes seen but not followed.
   Samples are still keyed by the numeric PID, so two followed lifetimes of one
   PID merge in the profile. `pid_reused` counts the reuse seen, as a lower
   bound.
-- A process that exits during the capture normally keeps its unwind tables
-  and cached symbol state for 5 s, so samples still queued for it resolve.
-  That is not a guarantee: when more than 4096 exited processes are waiting,
-  the oldest is released early and counted as `evicted early` in the report,
-  and the GPU's per-process tables have their own capacity.
-- Anything that has to read `/proc/<pid>` is unavailable as soon as the
-  process is gone, as for an exited `--pid` target today. Names not cached
-  before the exit degrade: Python frames, for example, can show as
-  `python:0x...` addresses.
+- A process that exits during the capture keeps its address-space mappings
+  until the profiles are written, so the native frames it recorded resolve.
+  Its unwind tables are released 5 s after the exit (sooner when more than
+  4096 exited processes are waiting, counted as `evicted early`); samples it
+  took before then are already unwound.
+- Python function names are read from the live process. In CPU profiles they
+  are read when the profile is written, so the Python frames of a process
+  that exited before the end of the capture show as `python:0x...` addresses,
+  as they do for an exited `--pid` target today.
 - With the DWARF unwinder (the default), `--profile` and `--offcpu` each build
   their own unwind tables and watch mappings for every followed process, so
   together they pay that cost twice.

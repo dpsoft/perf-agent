@@ -203,6 +203,13 @@ func (m *module) Detach(pid uint32) error {
 	return DetachProcess(pid, m.maps)
 }
 
+// Retire drops pid's walk state but keeps its resolver, so Python frames it
+// recorded before exiting still get names at collect. The resolver goes when
+// the PID changes hands (Detach) or the module closes.
+func (m *module) Retire(pid uint32) error {
+	return DetachProcess(pid, m.maps)
+}
+
 // Counters renders py_walk_counters as one line.
 //
 // The line is printed even when every counter is zero -- a zeroed line is

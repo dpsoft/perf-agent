@@ -34,6 +34,8 @@ type followOpts struct {
 	profileFlag   string   // "--profile-output" or "--offcpu-output"; "" for none
 	follow        bool
 	exitRootAfter string             // passed to workers.py as --exit-root-after
+	earlyWorker   string             // passed to workers.py as --early-worker
+	duration      string             // the capture's --duration; 6s when empty
 	before        func(t *testing.T) // runs once the workers exist
 }
 
@@ -52,9 +54,12 @@ func runFollow(t *testing.T, o followOpts) followRun {
 	dir := t.TempDir()
 	manifest, ready := filepath.Join(dir, "manifest"), filepath.Join(dir, "ready")
 
-	args := []string{"workloads/python/workers.py", "12", manifest, ready}
+	args := []string{"workloads/python/workers.py", "20", manifest, ready}
 	if o.exitRootAfter != "" {
 		args = append(args, "--exit-root-after", o.exitRootAfter)
+	}
+	if o.earlyWorker != "" {
+		args = append(args, "--early-worker", o.earlyWorker)
 	}
 	wl := exec.Command("python3", args...)
 	wl.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -82,7 +87,11 @@ func runFollow(t *testing.T, o followOpts) followRun {
 	}
 
 	run := followRun{root: uint32(wl.Process.Pid)} //nolint:gosec // a pid
-	agentArgs := append([]string{"--pid", strconv.Itoa(wl.Process.Pid), "--duration", "6s"}, o.agentArgs...)
+	duration := o.duration
+	if duration == "" {
+		duration = "6s"
+	}
+	agentArgs := append([]string{"--pid", strconv.Itoa(wl.Process.Pid), "--duration", duration}, o.agentArgs...)
 	if o.follow {
 		agentArgs = append(agentArgs, "--follow-children")
 	}
@@ -353,4 +362,44 @@ func TestFollowChildrenReportPrinted(t *testing.T) {
 func firstLines(s string, n int) string {
 	lines := strings.SplitN(s, "\n", n+1)
 	return strings.Join(lines[:min(n, len(lines))], "\n") + fmt.Sprintf("\n... (%d bytes)", len(s))
+}
+
+// A worker that exits long before the capture ends (more than the 5 s its
+// lifecycle state is retained) still has its native frames symbolized: the
+// CPU profilers symbolize at collect, after the capture, so an exit must not
+// drop the mappings they need then. Python names are not asserted: the CPU
+// path reads them from the live process at collect, so a process gone by
+// then shows python:0x... frames, as for an exited --pid target.
+func TestFollowChildrenSymbolizesAWorkerThatExitedEarly(t *testing.T) {
+	for _, row := range followRows {
+		if !row.cpu {
+			continue
+		}
+		t.Run(row.name, func(t *testing.T) {
+			r := runFollow(t, followOpts{
+				agentArgs: row.args, profileFlag: row.profileFlag, follow: true,
+				earlyWorker: "3", duration: "14s",
+			})
+			require.Zero(t, r.exitCode, r.out)
+			var early uint32
+			for pid, role := range r.roles {
+				if role == "early" {
+					early = pid
+				}
+			}
+			require.NotZero(t, early, "the early worker never started")
+			samples, named := 0, 0
+			for _, s := range r.profile.Sample {
+				if len(s.Label["pid"]) == 0 || s.Label["pid"][0] != strconv.FormatUint(uint64(early), 10) {
+					continue
+				}
+				samples++
+				if sampleHasFunction(s, "_PyEval_EvalFrameDefault") {
+					named++
+				}
+			}
+			require.NotZero(t, samples, "the early worker was not sampled")
+			require.NotZero(t, named, "none of the early worker's %d samples has a resolved native frame", samples)
+		})
+	}
 }

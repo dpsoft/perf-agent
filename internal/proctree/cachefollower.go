@@ -9,8 +9,8 @@ type AddrCache interface {
 // CacheFollower keeps a profiler's address-space cache in step with the
 // followed set, for profilers whose only PID-keyed state is that cache (the
 // FP CPU and off-CPU profilers). A new owner warms it inside the owner
-// fence, so a stale generation populates nothing; the owner's detach
-// invalidates it.
+// fence, so a stale generation populates nothing; a PID changing hands
+// invalidates it. An exit does not: see Removed.
 type CacheFollower struct {
 	cache  AddrCache
 	owners *Owners
@@ -50,11 +50,13 @@ func (f *CacheFollower) Exec(m Member) error {
 	return f.warm(m.TGID, e)
 }
 
-// Removed retires g if it still owns its PID.
+// Removed retires g if it still owns its PID. The cache entry stays: the
+// profilers symbolize at Collect, after the capture, and an exited process's
+// samples need its mappings then. A new owner of the PID warms over it.
 func (f *CacheFollower) Removed(g Gen) error {
 	cur, e, ok := f.owners.Current(g.TGID)
 	if ok && cur == g {
-		f.owners.Retire(g, e, f.detach(g.TGID))
+		f.owners.Retire(g, e, func() {})
 	}
 	return nil
 }

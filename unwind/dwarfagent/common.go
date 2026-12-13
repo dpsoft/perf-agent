@@ -317,6 +317,7 @@ func newSession(objs sessionObjs, pid int, systemWide bool, cpus []uint, tags []
 		detach := newPIDDetach(tracker, interpSet, interpLazy, resolver, logf)
 		sess.follower = newSessionFollower(owners, trackerCFI{t: tracker},
 			func(pid uint32) { resolver.Warm(pid) }, detach, follow.CountFailure)
+		sess.follower.retire = newPIDRetire(tracker, interpSet, interpLazy, logf)
 		tracker.SetExternalLifecycle(ownerFence{owners: owners})
 		if interpLazy != nil {
 			interpLazy.setAdmit(func(pid uint32) bool { return ownerFence{owners: owners}.Admit(pid) })

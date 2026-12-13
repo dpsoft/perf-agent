@@ -2,12 +2,16 @@
 """A launcher with worker processes, for --follow-children tests.
 
 usage: workers.py <seconds> <manifest> <ready-file> [--exit-root-after S]
+                  [--early-worker S]
 
 The root starts 2 fork and 2 spawn workers, then forks a ~20 ms busy child
 every 300 ms. Once <ready-file> exists (the test creates it after the agent
 logged that its bootstrap is done) it starts one more fork worker, so that
 worker is certainly created after the agent attached. Every process it
 starts is appended to <manifest> as "role pid".
+
+With --early-worker S one more fork worker starts with the late one and
+exits after S seconds, long before the capture ends.
 
 With --exit-root-after S the root exits at S seconds. Each worker notices
 its parent changed and execs the rust workload, so samples taken after the
@@ -48,11 +52,19 @@ def worker(deadline):
     os._exit(0)
 
 
+def early(seconds):
+    spin(seconds)
+    os._exit(0)
+
+
 def main():
     seconds, manifest, ready = float(sys.argv[1]), sys.argv[2], sys.argv[3]
     exit_root_after = None
     if "--exit-root-after" in sys.argv:
         exit_root_after = float(sys.argv[sys.argv.index("--exit-root-after") + 1])
+    early_after = None
+    if "--early-worker" in sys.argv:
+        early_after = float(sys.argv[sys.argv.index("--early-worker") + 1])
 
     start = time.time()
     deadline = start + seconds
@@ -80,6 +92,11 @@ def main():
             procs.append(p)
             record(manifest, "late", p.pid)
             late_started = True
+            if early_after is not None:
+                e = mp.get_context("fork").Process(target=early, args=(early_after,))
+                e.start()
+                procs.append(e)
+                record(manifest, "early", e.pid)
         pid = os.fork()
         if pid == 0:
             spin(0.02)

@@ -50,8 +50,10 @@ func TestCacheFollowerRefusedWarmDoesNotPopulate(t *testing.T) {
 	if err := f.Removed(g1); err != nil || len(cache.invalidated) != 0 {
 		t.Fatalf("removing a stale generation touched the cache: err %v invalidated %v", err, cache.invalidated)
 	}
-	if err := f.Removed(g2); err != nil || len(cache.invalidated) != 1 {
-		t.Fatalf("removing the owner: err %v invalidated %v, want one invalidation", err, cache.invalidated)
+	// The profilers symbolize at Collect, after the capture: an exited
+	// process keeps its cached mappings until its PID changes hands.
+	if err := f.Removed(g2); err != nil || len(cache.invalidated) != 0 {
+		t.Fatalf("removing the owner invalidated its cache before collect: err %v invalidated %v", err, cache.invalidated)
 	}
 	if f.Signal() != SignalLabels {
 		t.Fatalf("signal %q", f.Signal())

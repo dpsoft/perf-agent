@@ -1692,8 +1692,16 @@ func TestADeadlineAfterPerfAgentFinishedFailsNothing(t *testing.T) {
 	kills := 0
 	r := testRun(t, &kills)
 	r.spec.Launch = &LaunchSpec{Path: "/x/bench"}
+	// The target is a fake pid 11 that is still running at perf-agent's
+	// end, so the end recheck finds the same process. The host's own pid 11,
+	// if any, must not be what the recheck reads.
+	r.spec.Proc = fakeProc(t, 11, fakeStat(11, "bench", "S", 11), fakeStatus(ids(os.Getuid()), ids(os.Getgid()), "0000000000000000"), "", "/bin/true")
+	target, oe := Observe(r.spec.Proc, 11)
+	if oe != nil {
+		t.Fatalf("observe the fake target: %v", oe)
+	}
 	r.work = instance{11, 11}
-	r.targetKnown, r.target = true, TargetState{PID: 11, StartTime: 11}
+	r.targetKnown, r.target = true, target
 	r.readyAt = time.Now().Add(-time.Second)
 	r.setPhase(PhaseProfiling)
 	evs := make(chan Event, 3)

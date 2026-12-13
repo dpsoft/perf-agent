@@ -153,11 +153,21 @@ func (l *lazyInterp) sampled(pid uint32) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, seen := l.pids[pid]; seen {
+	_, seen := l.pids[pid]
+	l.mu.Unlock()
+	if seen {
 		return
 	}
+	// The admission check takes the owner lock, and an owner transition
+	// holds that lock while its detach calls forget, which takes l.mu: it is
+	// evaluated with l.mu released, and the bookkeeping is rechecked after.
+	// The worker revalidates ownership before publishing anything.
 	if l.admit != nil && !l.admit(pid) {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, seen := l.pids[pid]; seen {
 		return
 	}
 	select {

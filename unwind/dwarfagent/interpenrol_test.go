@@ -409,3 +409,45 @@ func TestRepeatedTransitionsKeepTheInFlightMarker(t *testing.T) {
 		t.Fatalf("EnrollFenced ran %d times, want 2 (the stale attempt and the latest owner)", len(enrolls))
 	}
 }
+
+// A sample's admission check takes the owner lock, and an owner transition
+// holds that lock while its detach calls forget, which takes the lazy lock.
+// The admission must not run under the lazy lock, or the two deadlock.
+func TestAdmissionDoesNotDeadlockWithATransitionsForget(t *testing.T) {
+	const pid = 7
+	g := proctree.Gen{TGID: pid, StartNS: 1}
+	o := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) { return g, true, nil })
+	if _, _, err := o.Adopt(g, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeEnroller(pid)
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	inAdmit := make(chan struct{})
+	var once sync.Once
+	l.setAdmit(func(p uint32) bool {
+		once.Do(func() { close(inAdmit) })
+		_, _, ok := o.Current(p) // the owner lock
+		return ok
+	})
+
+	done := make(chan struct{}, 2)
+	go func() { // the transition: holds the owner lock, then forgets
+		_, _, _ = o.Refresh(g, func() {
+			<-inAdmit
+			l.forget(pid)
+		})
+		done <- struct{}{}
+	}()
+	go func() {
+		l.sampled(pid)
+		done <- struct{}{}
+	}()
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("a sample's admission and a transition's forget deadlocked")
+		}
+	}
+}

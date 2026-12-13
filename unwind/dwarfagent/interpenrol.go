@@ -135,11 +135,15 @@ func (l *lazyInterp) forget(pid uint32) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.pids[pid] == pidEnrolling {
+	switch l.pids[pid] {
+	case pidEnrolling, pidEnrollingExited:
+		// Kept until the worker that is inside Enroll finishes, however
+		// many transitions happen meanwhile: it is that worker's cue to
+		// clean up instead of recording a final state over a newer owner.
 		l.pids[pid] = pidEnrollingExited
-		return
+	default:
+		delete(l.pids, pid)
 	}
-	delete(l.pids, pid)
 }
 
 // sampled is called from the ring reader for every sample with a user stack.
@@ -190,9 +194,10 @@ func (l *lazyInterp) exited(pid uint32) {
 	st, seen := l.pids[pid]
 	switch {
 	case !seen:
-	case st == pidEnrolling:
+	case st == pidEnrolling || st == pidEnrollingExited:
 		// The worker owns it until Enroll returns; detaching now would race
-		// the record Enroll is about to write.
+		// the record Enroll is about to write. A repeated exit keeps the
+		// marker for the same reason.
 		l.pids[pid] = pidEnrollingExited
 	default:
 		delete(l.pids, pid)

@@ -364,3 +364,48 @@ func TestPIDDetachToleratesNilParts(t *testing.T) {
 	detach := newPIDDetach(nil, nil, nil, nil, t.Logf)
 	detach(5) // must not panic
 }
+
+// Two transitions while one enrolment is blocked: the in-flight marker must
+// survive both, so the stale worker cannot write a final state over the
+// latest owner, whose next sample must really enrol it.
+func TestRepeatedTransitionsKeepTheInFlightMarker(t *testing.T) {
+	const pid = 7
+	gens := []proctree.Gen{{TGID: pid, StartNS: 1}, {TGID: pid, StartNS: 2}, {TGID: pid, StartNS: 3}}
+	cur := gens[0]
+	var cmu sync.Mutex
+	o := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) {
+		cmu.Lock()
+		defer cmu.Unlock()
+		return cur, true, nil
+	})
+	if _, _, err := o.Adopt(gens[0], func() {}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeEnroller(pid)
+	f.entered, f.release = make(chan uint32, 1), make(chan struct{})
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	followFence(l, o)
+
+	l.sampled(pid)
+	<-f.entered
+	for _, g := range gens[1:] { // two transitions while discovery is blocked
+		cmu.Lock()
+		cur = g
+		cmu.Unlock()
+		if _, _, err := o.Adopt(g, func() { l.forget(pid) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.sampled(pid) // a sample of the latest owner before the stale worker finishes
+	close(f.release)
+	waitEnroll(t, f, pid)
+	time.Sleep(20 * time.Millisecond)
+
+	f.entered = nil
+	l.sampled(pid)
+	waitEnroll(t, f, pid) // the latest owner is really enrolled
+	if enrolls, _ := f.counts(); len(enrolls) != 2 {
+		t.Fatalf("EnrollFenced ran %d times, want 2 (the stale attempt and the latest owner)", len(enrolls))
+	}
+}

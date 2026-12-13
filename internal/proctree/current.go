@@ -86,6 +86,10 @@ func (kt *kernelTree) current(pid uint32) (Gen, bool, error) {
 	if err != nil {
 		return Gen{}, false, fmt.Errorf("pidfd_open %d: %w", pid, err)
 	}
+	if pidfd, err = nonZeroFD(pidfd); err != nil {
+		_ = unix.Close(0)
+		return Gen{}, false, err
+	}
 	defer unix.Close(pidfd)
 
 	raw, err := readTaskIterByPidfd(kt.objs.GenQuery, pidfd)
@@ -100,6 +104,9 @@ func (kt *kernelTree) current(pid uint32) (Gen, bool, error) {
 	if err != nil {
 		return Gen{}, false, err
 	}
+	if kt.beforeFinalPoll != nil {
+		kt.beforeFinalPoll()
+	}
 	alive, err := pidfdAlive(pidfd)
 	if err != nil {
 		return Gen{}, false, err
@@ -113,3 +120,18 @@ func (kt *kernelTree) current(pid uint32) (Gen, bool, error) {
 func pidfdOpenForTest(pid int) (int, error) { return unix.PidfdOpen(pid, 0) }
 
 func closeFD(fd int) { _ = unix.Close(fd) }
+
+// nonZeroFD returns fd unchanged unless it is 0, which the task iterator
+// reads as "no filter": then it moves the descriptor to the lowest free slot
+// above 0 and releases 0.
+func nonZeroFD(fd int) (int, error) {
+	if fd != 0 {
+		return fd, nil
+	}
+	moved, err := unix.FcntlInt(0, unix.F_DUPFD_CLOEXEC, 1)
+	if err != nil {
+		return -1, fmt.Errorf("move pidfd off descriptor 0: %w", err)
+	}
+	_ = unix.Close(0)
+	return moved, nil
+}

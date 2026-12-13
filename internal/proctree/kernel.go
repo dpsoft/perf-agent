@@ -31,6 +31,8 @@ const rootSeeded = 1
 type kernelTree struct {
 	objs  proctreeObjects
 	links []link.Link
+
+	beforeFinalPoll func() // test seam: runs between the lookup and the final pidfd poll
 }
 
 // FollowedMapSpec returns a copy of the embedded `followed` map spec, so a

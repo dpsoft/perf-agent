@@ -183,12 +183,21 @@ func (d drainingRunner) runPass() error {
 	return err
 }
 
+// startupDrainBudget is about two full rings of 48-byte records.
+const startupDrainBudget = 2 * (256 << 10) / 48
+
 // drainRing applies every record already in the ring, without blocking.
 // It runs only before the reader goroutine exists.
 func (t *Tracker) drainRing() {
 	t.rd.SetDeadline(time.Now())
 	var rec ringbuf.Record
-	for t.rd.ReadInto(&rec) == nil {
+	// Bounded: a churning tree can keep the ring non-empty indefinitely,
+	// and the deadline only limits waiting once it is empty. What is left
+	// is applied by the reader goroutine or repaired by reconciliation.
+	for range startupDrainBudget {
+		if t.rd.ReadInto(&rec) != nil {
+			break
+		}
 		if ev, ok := decodeEvent(rec.RawSample); ok && (t.cfg.dropEvent == nil || !t.cfg.dropEvent(ev)) {
 			t.mirror.apply(ev)
 		}

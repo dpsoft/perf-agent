@@ -411,3 +411,20 @@ func TestAttachDropsTombstonesNoSubscriberSaw(t *testing.T) {
 	m.expire(clk.now())
 	require.Equal(t, []string{"added 8@100"}, rec.log)
 }
+
+// An older generation still pending when the subscriber attached is not
+// replayed, so its later retirement must not reach that subscriber either.
+func TestUnreplayedPendingGenerationNeverDeliversRemoved(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	m := newMirror(clk.now, nil)
+	m.apply(fork(7, 100))
+	m.apply(fork(7, 200)) // 7@100 is now pending, not current
+	rec := &recorder{signal: SignalCFI}
+	m.attach([]Subscriber{rec})
+	require.Equal(t, []string{"added 7@200"}, rec.log)
+
+	m.reconcile(map[Gen]proctreeFollowedVal{{TGID: 7, StartNS: 200}: {}}, func(g Gen) (bool, error) { return g.StartNS == 100, nil })
+	clk.advance(10 * time.Second)
+	m.expire(clk.now())
+	require.Equal(t, []string{"added 7@200"}, rec.log, "7@100 was never Added to this subscriber")
+}

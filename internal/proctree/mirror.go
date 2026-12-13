@@ -116,6 +116,11 @@ type mirror struct {
 
 	overflowSeen map[Gen]struct{}
 
+	// delivered holds the generations whose Added reached the current
+	// subscribers. Exec and Removed go only to those, so a subscriber never
+	// hears of a generation it was not told about.
+	delivered map[Gen]struct{}
+
 	frozen bool
 	c      mirrorCounters
 }
@@ -133,6 +138,7 @@ func newMirror(now func() time.Time, subs []Subscriber) *mirror {
 		retiredSet:   make(map[Gen]struct{}),
 		retiredPID:   make(map[uint32]int),
 		overflowSeen: make(map[Gen]struct{}),
+		delivered:    make(map[Gen]struct{}),
 		c:            mirrorCounters{Failures: make(map[Signal]uint64)},
 	}
 }
@@ -365,12 +371,11 @@ func (m *mirror) currentMembers() []Member {
 }
 
 // attach installs the subscribers and replays the current members to them.
-// Tombstones of generations that retired before any subscriber attached are
-// dropped without a Removed: no subscriber was ever told they were Added.
+// The delivery record restarts with the replay: generations that retired or
+// were pending before it are never Exec'd or Removed to these subscribers,
+// while their tombstones still count and retain as before.
 func (m *mirror) attach(subs []Subscriber) {
-	m.tombs.Init()
-	clear(m.tombByGen)
-	clear(m.tombByPID)
+	clear(m.delivered)
 	m.subs = subs
 	if !m.frozen {
 		m.replayAdded()
@@ -399,6 +404,7 @@ func (m *mirror) deliverAdded(mem Member) {
 	if m.frozen {
 		return
 	}
+	m.delivered[mem.Gen] = struct{}{}
 	for _, s := range m.subs {
 		if err := s.Added(mem); err != nil {
 			m.c.Failures[s.Signal()]++
@@ -407,7 +413,7 @@ func (m *mirror) deliverAdded(mem Member) {
 }
 
 func (m *mirror) deliverExec(mem Member) {
-	if m.frozen {
+	if _, ok := m.delivered[mem.Gen]; m.frozen || !ok {
 		return
 	}
 	for _, s := range m.subs {
@@ -418,9 +424,10 @@ func (m *mirror) deliverExec(mem Member) {
 }
 
 func (m *mirror) deliverRemoved(g Gen) {
-	if m.frozen {
+	if _, ok := m.delivered[g]; m.frozen || !ok {
 		return
 	}
+	delete(m.delivered, g)
 	for _, s := range m.subs {
 		if err := s.Removed(g); err != nil {
 			m.c.Failures[s.Signal()]++

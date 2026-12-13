@@ -13,9 +13,10 @@ import (
 
 // cilium/ebpf's AttachIter exposes only a map target, so this narrow wrapper
 // creates a task iterator link bound to one process through its pidfd
-// (bpf_iter_link_info.task.pid_fd, Linux 6.1+). Binding by pidfd rather than
-// by number means the iterator visits exactly the process the pidfd refers
-// to, never a later occupant of its PID.
+// (bpf_iter_link_info.task.pid_fd, Linux 6.1+). The kernel resolves the
+// pidfd to a numeric TGID when the link is created and iterates that number
+// later, so the binding alone does not exclude a successor: current's final
+// pidfd liveness check is what ties the answer to the pidfd's process.
 
 const (
 	bpfCmdLinkCreate = 28 // BPF_LINK_CREATE
@@ -61,15 +62,20 @@ func bpfSyscall(cmd int, attr unsafe.Pointer, size uintptr) (int, error) {
 // pidfd and returns everything it wrote. Every descriptor it creates is
 // closed before it returns, on every path.
 func readTaskIterByPidfd(prog *ebpf.Program, pidfd int) ([]byte, error) {
-	info := iterTaskInfo{pidFd: uint32(pidfd)}
+	// attr carries info's address as an integer, which the garbage
+	// collector does not track: info lives on the heap and stays pinned
+	// until the syscall returns, so that address cannot go stale.
+	info := &iterTaskInfo{pidFd: uint32(pidfd)}
+	var pin runtime.Pinner
+	pin.Pin(info)
+	defer pin.Unpin()
 	attr := linkCreateIterAttr{
 		progFd:      uint32(prog.FD()),
 		attachType:  uint32(ebpf.AttachTraceIter),
-		iterInfo:    uint64(uintptr(unsafe.Pointer(&info))),
-		iterInfoLen: uint32(unsafe.Sizeof(info)),
+		iterInfo:    uint64(uintptr(unsafe.Pointer(info))),
+		iterInfoLen: uint32(unsafe.Sizeof(*info)),
 	}
 	linkFd, err := bpfSyscall(bpfCmdLinkCreate, unsafe.Pointer(&attr), unsafe.Sizeof(attr))
-	runtime.KeepAlive(&info)
 	if err != nil {
 		return nil, fmt.Errorf("create pidfd task iterator link: %w", err)
 	}

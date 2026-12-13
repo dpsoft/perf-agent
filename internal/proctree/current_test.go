@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func genRecs(recs ...Gen) []byte {
@@ -90,4 +91,51 @@ func TestCurrentReportsExactFollowedGeneration(t *testing.T) {
 	_, ok, err = kt.current(1) // init: alive, never followed here
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+// The task iterator reads pid_fd == 0 as "no filter", so a pidfd that lands
+// on descriptor 0 must move before it is used.
+func TestNonZeroFDMovesDescriptorZero(t *testing.T) {
+	saved, err := unix.Dup(0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Dup2(saved, 0); _ = unix.Close(saved) }()
+	require.NoError(t, unix.Close(0))
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	require.NoError(t, err)
+	require.Equal(t, 0, fd, "the pidfd took the free slot 0")
+
+	moved, err := nonZeroFD(fd)
+	require.NoError(t, err)
+	require.Positive(t, moved)
+	defer unix.Close(moved)
+	_, err = unix.FcntlInt(0, unix.F_GETFD, 0)
+	require.Error(t, err, "descriptor 0 was released")
+
+	same, err := nonZeroFD(moved)
+	require.NoError(t, err)
+	require.Equal(t, moved, same)
+}
+
+// [caps] The final poll is what binds the answer to a live process: a
+// process that exits between the lookup and the poll is not followed.
+func TestCurrentRejectsAProcessThatExitsMidQuery(t *testing.T) {
+	requireTrackerCaps(t)
+	self := uint32(os.Getpid())
+	kt, err := loadKernelTree(self)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kt.close() })
+	require.NoError(t, kt.attachLifecycle())
+	_, err = bootstrap(kt, self)
+	require.NoError(t, err)
+
+	cmd := exec.Command("/bin/sleep", "30")
+	require.NoError(t, cmd.Start())
+	child := uint32(cmd.Process.Pid)
+	kt.beforeFinalPoll = func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+	_, ok, err := kt.current(child)
+	require.NoError(t, err)
+	require.False(t, ok, "it was a member at the lookup but dead at the poll")
 }

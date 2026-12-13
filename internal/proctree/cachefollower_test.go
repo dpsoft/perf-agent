@@ -1,10 +1,8 @@
-package profile
+package proctree
 
 import (
 	"sync"
 	"testing"
-
-	"github.com/dpsoft/perf-agent/internal/proctree"
 )
 
 type fakeCache struct {
@@ -26,24 +24,24 @@ func (f *fakeCache) Invalidate(pid uint32) {
 	f.mu.Unlock()
 }
 
-func TestFPFollowerRefusedWarmDoesNotPopulate(t *testing.T) {
-	g1, g2 := proctree.Gen{TGID: 7, StartNS: 1}, proctree.Gen{TGID: 7, StartNS: 2}
+func TestCacheFollowerRefusedWarmDoesNotPopulate(t *testing.T) {
+	g1, g2 := Gen{TGID: 7, StartNS: 1}, Gen{TGID: 7, StartNS: 2}
 	cur := g2 // the kernel already has the newer lifetime
-	owners := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) { return cur, true, nil })
+	owners := NewOwners(func(uint32) (Gen, bool, error) { return cur, true, nil })
 	cache := &fakeCache{}
-	f := newFPFollower(cache, owners)
+	f := NewCacheFollower(cache, owners)
 
-	if err := f.Added(proctree.Member{Gen: g1}); err != nil {
+	if err := f.Added(Member{Gen: g1}); err != nil {
 		t.Fatalf("a stale Added is not a failure: %v", err)
 	}
-	if err := f.Exec(proctree.Member{Gen: g1, ExecRev: 1}); err != nil {
+	if err := f.Exec(Member{Gen: g1, ExecRev: 1}); err != nil {
 		t.Fatalf("a stale Exec is not a failure: %v", err)
 	}
 	if len(cache.warmed) != 0 {
 		t.Fatalf("a stale generation warmed the cache %d time(s)", len(cache.warmed))
 	}
 
-	if err := f.Added(proctree.Member{Gen: g2}); err != nil {
+	if err := f.Added(Member{Gen: g2}); err != nil {
 		t.Fatal(err)
 	}
 	if len(cache.warmed) != 1 {
@@ -55,7 +53,7 @@ func TestFPFollowerRefusedWarmDoesNotPopulate(t *testing.T) {
 	if err := f.Removed(g2); err != nil || len(cache.invalidated) != 1 {
 		t.Fatalf("removing the owner: err %v invalidated %v, want one invalidation", err, cache.invalidated)
 	}
-	if f.Signal() != proctree.SignalLabels {
+	if f.Signal() != SignalLabels {
 		t.Fatalf("signal %q", f.Signal())
 	}
 }

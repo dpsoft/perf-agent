@@ -135,7 +135,7 @@ func NewProfiler(pid int, systemWide bool, cpus []uint, tags []string, sampleRat
 		follow:           follow,
 	}
 	if follow != nil {
-		follow.Subscribe(newFPFollower(resolver, proctree.NewOwners(follow.Current)))
+		follow.Subscribe(proctree.NewCacheFollower(resolver, proctree.NewOwners(follow.Current)))
 		return pr, nil
 	}
 

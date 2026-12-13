@@ -11,6 +11,7 @@ import (
 	"github.com/cilium/ebpf/link"
 
 	"github.com/dpsoft/perf-agent/internal/bpfstack"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
 	"github.com/dpsoft/perf-agent/unwind/procmap"
@@ -27,6 +28,7 @@ type Profiler struct {
 	link             link.Link
 	tags             []string
 	labels           map[string]string
+	follow           *proctree.Tracker // non-nil: follow mode
 }
 
 // stackBuilder accumulates symbolized stack frames
@@ -44,7 +46,11 @@ func (s *stackBuilder) append(f pprof.Frame) {
 // cfg.KernelStacks). When false, kernel-stack capture is fully bypassed
 // at sample time. The off-CPU FP profiler has no per-PID pid_config
 // setter, so the gate lives entirely in the BPF program.
-func NewProfiler(pid int, systemWide bool, tags []string, labels map[string]string, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*Profiler, error) {
+//
+// follow, when non-nil, is follow mode: the program admits the tracker's
+// followed set instead of pid_filter, samples are labelled with pid and
+// comm, and the address cache follows the set (see profile.NewProfiler).
+func NewProfiler(pid int, systemWide bool, tags []string, labels map[string]string, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool, follow *proctree.Tracker) (*Profiler, error) {
 	spec, err := loadOffcpu()
 	if err != nil {
 		return nil, fmt.Errorf("load offcpu spec: %w", err)
@@ -61,13 +67,21 @@ func NewProfiler(pid int, systemWide bool, tags []string, labels map[string]stri
 		return nil, fmt.Errorf("set kernel_stacks_enabled: %w", err)
 	}
 
+	var opts *ebpf.CollectionOptions
+	if follow != nil {
+		if err := spec.Variables["follow_mode"].Set(true); err != nil {
+			return nil, fmt.Errorf("set follow_mode: %w", err)
+		}
+		opts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": follow.Map()}}
+	}
+
 	objs := &offcpuObjects{}
-	if err := spec.LoadAndAssign(objs, nil); err != nil {
+	if err := spec.LoadAndAssign(objs, opts); err != nil {
 		return nil, fmt.Errorf("load offcpu objects: %w", err)
 	}
 
 	// Configure PID filter only for the targeted mode
-	if !systemWide {
+	if !systemWide && follow == nil {
 		trackValue := uint8(1)
 		if err := objs.PidFilter.Update(uint32(pid), &trackValue, ebpf.UpdateAny); err != nil {
 			_ = objs.Close()
@@ -93,6 +107,11 @@ func NewProfiler(pid int, systemWide bool, tags []string, labels map[string]stri
 		link:             tp,
 		tags:             tags,
 		labels:           labels,
+		follow:           follow,
+	}
+	if follow != nil {
+		follow.Subscribe(proctree.NewCacheFollower(resolver, proctree.NewOwners(follow.Current)))
+		return pr, nil
 	}
 
 	// See the same block in profile/profiler.go: mappings are read at collect
@@ -236,6 +255,9 @@ func (pr *Profiler) Collect(w io.Writer) error {
 			SampleType:  pprof.SampleTypeOffCpu,
 			Stack:       sb.stack,
 			Value:       value,
+		}
+		if pr.follow != nil {
+			sample.Labels = pr.follow.SampleLabels(samplePid)
 		}
 		builders.AddSample(&sample)
 	}

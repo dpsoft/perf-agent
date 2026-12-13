@@ -402,15 +402,27 @@ func (l *Ledger) noteNoncompliantLocked(k Key) {
 		return
 	}
 	l.stats.Noncompliant++
-	if len(l.noncompliantOrder) >= noncompliantMax {
-		for len(l.noncompliantOrder) > 0 && len(l.noncompliant) >= noncompliantMax {
-			old := l.noncompliantOrder[0]
-			l.noncompliantOrder = l.noncompliantOrder[1:]
-			delete(l.noncompliant, old)
-		}
+	// Evict oldest-first while full. Entries for keys already released are
+	// stale: skip them, they free nothing.
+	for len(l.noncompliant) >= noncompliantMax && len(l.noncompliantOrder) > 0 {
+		old := l.noncompliantOrder[0]
+		l.noncompliantOrder = l.noncompliantOrder[1:]
+		delete(l.noncompliant, old)
 	}
 	l.noncompliant[k] = struct{}{}
 	l.noncompliantOrder = append(l.noncompliantOrder, k)
+	// Released drops keys from the map but not from the order, so churn of
+	// short-lived clients would grow it without bound: compact once it holds
+	// twice what the map can, keeping only live entries, oldest first.
+	if len(l.noncompliantOrder) > 2*noncompliantMax {
+		kept := make([]Key, 0, len(l.noncompliant))
+		for _, o := range l.noncompliantOrder {
+			if _, ok := l.noncompliant[o]; ok {
+				kept = append(kept, o)
+			}
+		}
+		l.noncompliantOrder = kept
+	}
 }
 
 // ValidExec records a valid GPU execution attributed to k. It confirms

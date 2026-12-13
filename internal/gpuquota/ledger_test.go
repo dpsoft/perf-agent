@@ -591,3 +591,36 @@ func TestCapInvariantUnderRandomOps(t *testing.T) {
 		}
 	}
 }
+
+func TestNoncompliantMemoryStaysBoundedUnderChurn(t *testing.T) {
+	l := New(Limit{Count: 1}, 16)
+	live := Key{TGID: 1, StartNS: 1}
+	l.Enroll(live) // a long-lived noncompliant client
+	for i := range 5 * noncompliantMax {
+		k := Key{TGID: uint32(10 + i), StartNS: uint64(i + 1)}
+		l.Enroll(k)
+		l.Released(k)
+	}
+	if n := len(l.noncompliant); n > noncompliantMax {
+		t.Fatalf("noncompliant map holds %d, bound %d", n, noncompliantMax)
+	}
+	if n := len(l.noncompliantOrder); n > 2*noncompliantMax {
+		t.Fatalf("noncompliant order holds %d, bound %d", n, 2*noncompliantMax)
+	}
+	if !l.CFIAllowed(live) {
+		t.Fatal("the live noncompliant client lost CFI to churn of dead ones")
+	}
+	// Filling the set with live clients still evicts oldest-first.
+	for i := range noncompliantMax + 10 {
+		l.Enroll(Key{TGID: uint32(100000 + i), StartNS: 1})
+	}
+	if n := len(l.noncompliant); n > noncompliantMax {
+		t.Fatalf("map holds %d after filling", n)
+	}
+	if n := len(l.noncompliantOrder); n > 2*noncompliantMax {
+		t.Fatalf("order holds %d after filling", n)
+	}
+	if !l.CFIAllowed(Key{TGID: uint32(100000 + noncompliantMax + 9), StartNS: 1}) {
+		t.Fatal("the newest live client was evicted")
+	}
+}

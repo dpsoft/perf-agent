@@ -133,6 +133,10 @@ func NewTableStore(cfi, cfiLen *ebpf.Map) *TableStore {
 	return s
 }
 
+// afterReleaseDecision is a test seam: it runs once a release has decided
+// it held the last reference, before the eviction.
+var afterReleaseDecision = func() {}
+
 // NewLease returns a fresh holder, distinct from every PID holder and from
 // every other lease.
 func (s *TableStore) NewLease() Holder {
@@ -147,9 +151,14 @@ func (s *TableStore) NewLease() Holder {
 // (once per distinct binary) and the waiters re-check their own key, so the
 // spurious wakeups cost a map lookup and the store keeps no per-table state
 // it would have to garbage-collect.
-func (s *TableStore) beginInstall(tableID uint64) bool {
+func (s *TableStore) beginInstall(tableID uint64, h Holder) bool {
 	s.instMu.Lock()
 	defer s.instMu.Unlock()
+	// The reference is taken under instMu, the lock a final release holds
+	// from its "last holder" decision through the eviction. So this holder
+	// either counts before that decision, and there is no eviction, or
+	// arrives after it, finds the table no longer installed, and compiles.
+	s.rc.Acquire(tableID, h)
 	for {
 		if _, ok := s.installed[tableID]; ok {
 			return false
@@ -224,12 +233,11 @@ func (s *TableStore) AcquireBinaryAs(binPath, openPath string, h Holder) (tableI
 		return 0, false, fmt.Errorf("build-id %s: %w", binPath, err)
 	}
 	tableID = TableIDForBuildID(buildID)
-	s.rc.Acquire(tableID, h)
 	// NOT `if rc > 1 { return }`: the refcount rises before the first holder
 	// has written anything, so that test returned "installed" for a table
 	// that was still being compiled. See the instMu/installed comment on
 	// TableStore. beginInstall waits for the install in flight instead.
-	if !s.beginInstall(tableID) {
+	if !s.beginInstall(tableID, h) {
 		return tableID, false, nil // already in the maps, and finished
 	}
 	// `claimed`, not the named result. Every failure path below returns
@@ -280,9 +288,15 @@ func (s *TableStore) ReleaseBinary(tableID uint64, pid uint32) error {
 
 // ReleaseBinaryAs is ReleaseBinary for holder h.
 func (s *TableStore) ReleaseBinaryAs(tableID uint64, h Holder) error {
+	// instMu from the decision through the eviction: an acquirer takes its
+	// reference under the same lock (beginInstall), so none can slip in
+	// between "this was the last holder" and the deletes.
+	s.instMu.Lock()
 	if rc := s.rc.Release(tableID, h); rc > 0 {
+		s.instMu.Unlock()
 		return nil
 	}
+	afterReleaseDecision()
 	// instMu is held across BOTH the forget and the deletes, not just the
 	// forget. Dropping it in between leaves a window in which the rows are
 	// still in the maps and `installed` no longer says so - harmless - and,
@@ -290,7 +304,6 @@ func (s *TableStore) ReleaseBinaryAs(tableID uint64, h Holder) error {
 	// told "installed" for rows that are about to be deleted. Holding it
 	// makes eviction atomic with respect to beginInstall: an acquirer either
 	// sees the table before the eviction starts, or compiles it again.
-	s.instMu.Lock()
 	defer func() {
 		s.instMu.Unlock()
 		s.instCond.Broadcast()

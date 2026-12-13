@@ -25,12 +25,12 @@ func TestASecondInstallerWaitsForTheFirstInsteadOfAssumingItFinished(t *testing.
 	s := NewTableStore(nil, nil)
 	const tid uint64 = 0x1234
 
-	if !s.beginInstall(tid) {
+	if !s.beginInstall(tid, 0) {
 		t.Fatal("the first caller must be the one that installs")
 	}
 
 	second := make(chan bool, 1)
-	go func() { second <- s.beginInstall(tid) }()
+	go func() { second <- s.beginInstall(tid, 0) }()
 
 	select {
 	case got := <-second:
@@ -54,12 +54,12 @@ func TestAFailedInstallLetsTheNextCallerTryAgain(t *testing.T) {
 	s := NewTableStore(nil, nil)
 	const tid uint64 = 0x1234
 
-	if !s.beginInstall(tid) {
+	if !s.beginInstall(tid, 0) {
 		t.Fatal("first caller")
 	}
 	s.endInstall(tid, false) // compile or populate failed
 
-	if !s.beginInstall(tid) {
+	if !s.beginInstall(tid, 0) {
 		t.Fatal("a table whose install FAILED must not be recorded as present: " +
 			"the next caller would inherit rows that were never written")
 	}
@@ -70,16 +70,16 @@ func TestAnEvictedTableIsNoLongerConsideredInstalled(t *testing.T) {
 	s := NewTableStore(nil, nil)
 	const tid uint64 = 0x1234
 
-	if !s.beginInstall(tid) {
+	if !s.beginInstall(tid, 0) {
 		t.Fatal("first caller")
 	}
 	s.endInstall(tid, true)
-	if s.beginInstall(tid) {
+	if s.beginInstall(tid, 0) {
 		t.Fatal("an installed table must not be recompiled")
 	}
 
 	s.forgetInstall(tid) // what ReleaseBinary does once the refcount hits zero
-	if !s.beginInstall(tid) {
+	if !s.beginInstall(tid, 0) {
 		t.Fatal("after eviction the rows are gone from the maps; the next acquire must compile again")
 	}
 	s.endInstall(tid, true)
@@ -89,13 +89,13 @@ func TestAnEvictedTableIsNoLongerConsideredInstalled(t *testing.T) {
 // slow libcuda compile must not serialize every other binary in the process.
 func TestInstallsOfDifferentTablesDoNotBlockEachOther(t *testing.T) {
 	s := NewTableStore(nil, nil)
-	if !s.beginInstall(1) {
+	if !s.beginInstall(1, 0) {
 		t.Fatal("table 1")
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if !s.beginInstall(2) {
+		if !s.beginInstall(2, 0) {
 			t.Error("table 2 was refused while table 1 was installing")
 		}
 		s.endInstall(2, true)
@@ -126,7 +126,7 @@ func TestExactlyOneCallerInstallsUnderContention(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if s.beginInstall(tid) {
+			if s.beginInstall(tid, 0) {
 				mu.Lock()
 				installs++
 				mu.Unlock()

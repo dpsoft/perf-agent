@@ -651,6 +651,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				nil, // follow: wired with --follow-children
 			)
 			if err != nil {
 				return fmt.Errorf("create DWARF CPU profiler: %w", err)
@@ -676,6 +677,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				nil, // follow: wired with --follow-children
 			)
 			if err != nil {
 				return fmt.Errorf("create DWARF CPU profiler: %w", err)

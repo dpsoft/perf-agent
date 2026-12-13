@@ -33,6 +33,11 @@ type Report struct {
 
 	Failures       map[Signal]uint64
 	GPUNotFollowed uint64
+
+	// Filled by the agent from the profilers' unwind-table trackers: CFI
+	// commits that could neither finish nor roll back, and table leases
+	// kept because their references could not be shown gone.
+	PoisonedCommits, LeakedLeases uint64
 }
 
 var reportSignals = []Signal{SignalCFI, SignalInterp, SignalGPUEager, SignalLabels}
@@ -81,6 +86,7 @@ func (r Report) Lines() []string {
 	lines = append(lines,
 		"failures: "+strings.Join(parts, " "),
 		fmt.Sprintf("gpu_not_followed: %d", r.GPUNotFollowed),
+		fmt.Sprintf("unwind tables: %d poisoned commit(s), %d leaked lease(s)", r.PoisonedCommits, r.LeakedLeases),
 	)
 	return lines
 }

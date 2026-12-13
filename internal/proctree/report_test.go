@@ -25,6 +25,7 @@ func TestReportLinesNameEveryLimit(t *testing.T) {
 	require.Contains(t, lines, "pid_reused: 1 (lower bound)")
 	require.Contains(t, lines, "failures: cfi=1 interp=2 gpu_eager=0 labels=0")
 	require.Contains(t, lines, "gpu_not_followed: 0")
+	require.Contains(t, lines, "unwind tables: 0 poisoned commit(s), 0 leaked lease(s)")
 
 	r.RingbufLost = 4
 	r.BootstrapPasses, r.BootstrapConverged, r.BootstrapScanErrors = 8, false, 1

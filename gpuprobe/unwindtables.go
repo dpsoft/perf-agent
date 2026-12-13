@@ -1038,3 +1038,15 @@ func (r *pidRegistry) close() {
 		_ = c.Close()
 	}
 }
+
+// unwindTableStats reports the CFI tracker's poisoned commits and leaked
+// leases; zero for a registrar without one.
+func (r *pidRegistry) unwindTableStats() ehmaps.TrackerStats {
+	if r == nil {
+		return ehmaps.TrackerStats{}
+	}
+	if er, ok := r.reg.(*ehmapsRegistrar); ok && er.tracker != nil {
+		return er.tracker.Stats()
+	}
+	return ehmaps.TrackerStats{}
+}

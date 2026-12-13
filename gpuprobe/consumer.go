@@ -45,6 +45,7 @@ import (
 	"github.com/dpsoft/perf-agent/internal/usdt"
 	pp "github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 	"github.com/dpsoft/perf-agent/unwind/interp"
 )
 
@@ -3642,3 +3643,7 @@ func roundRingBytes(n int) (uint32, error) {
 	}
 	return uint32(size), nil
 }
+
+// UnwindTableStats reports the GPU unwind-table tracker's poisoned commits
+// and leaked leases.
+func (c *Consumer) UnwindTableStats() ehmaps.TrackerStats { return c.unwind.unwindTableStats() }

@@ -34,6 +34,7 @@ import (
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 )
 
 // Config is what the agent supplies. The pipeline's many capacity dials are
@@ -548,4 +549,13 @@ func followedShimMappers(shimPath string, follow *proctree.Tracker) []int {
 		}
 	}
 	return eager
+}
+
+// UnwindTableStats reports the GPU unwind-table tracker's poisoned commits
+// and leaked leases.
+func (p *Profiler) UnwindTableStats() ehmaps.TrackerStats {
+	if p == nil || p.consumer == nil {
+		return ehmaps.TrackerStats{}
+	}
+	return p.consumer.UnwindTableStats()
 }

@@ -648,3 +648,12 @@ func hashPCs(pcs []uint64) uint64 {
 
 // SetCapture supplies metadata for the next collection; call before Collect.
 func (s *session) SetCapture(c pprof.CaptureWindow) { s.capture = &c }
+
+// UnwindTableStats reports the unwind-table tracker's poisoned commits and
+// leaked leases.
+func (s *session) UnwindTableStats() ehmaps.TrackerStats {
+	if s == nil || s.tracker == nil {
+		return ehmaps.TrackerStats{}
+	}
+	return s.tracker.Stats()
+}

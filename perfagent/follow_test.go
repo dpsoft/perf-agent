@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 )
 
 // events records the order of lifecycle calls across fakes.
@@ -227,4 +229,27 @@ func TestStartWiresSourceAndControlSeparately(t *testing.T) {
 	require.Equal(t, 1, ctl.runs)
 	require.NoError(t, a.Close())
 	require.Equal(t, 1, ctl.closes)
+}
+
+// tableProfiler is a slow profiler that also reports unwind-table stats.
+type tableProfiler struct {
+	slowProfiler
+	st ehmaps.TrackerStats
+}
+
+func (p *tableProfiler) UnwindTableStats() ehmaps.TrackerStats { return p.st }
+
+// The follow report sums poisoned commits and leaked leases over every
+// profiler that keeps unwind tables.
+func TestFollowReportSumsUnwindTableStats(t *testing.T) {
+	ev := &events{}
+	a := followAgent(t, &fakeControl{ev: ev}, ev)
+	a.cpuProfiler = &tableProfiler{slowProfiler{name: "cpu", ev: ev}, ehmaps.TrackerStats{PoisonedCommits: 1, LeakedLeases: 2}}
+	a.offcpuProfiler = &tableProfiler{slowProfiler{name: "offcpu", ev: ev}, ehmaps.TrackerStats{PoisonedCommits: 3}}
+	var buf strings.Builder
+	defer func(w io.Writer, f int) { log.SetOutput(w); log.SetFlags(f) }(log.Writer(), log.Flags())
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	a.logFollowReport()
+	require.Contains(t, buf.String(), "follow: unwind tables: 4 poisoned commit(s), 2 leaked lease(s)")
 }

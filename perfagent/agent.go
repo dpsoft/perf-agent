@@ -39,6 +39,7 @@ import (
 	"github.com/dpsoft/perf-agent/symbolize"
 	"github.com/dpsoft/perf-agent/symbolize/debuginfod"
 	"github.com/dpsoft/perf-agent/unwind/dwarfagent"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 	"github.com/dpsoft/perf-agent/unwind/procmap"
 )
 
@@ -118,6 +119,17 @@ type Agent struct {
 	mu      sync.Mutex
 	started bool
 }
+
+// unwindTableStatser is a profiler that keeps per-process unwind tables.
+type unwindTableStatser interface {
+	UnwindTableStats() ehmaps.TrackerStats
+}
+
+var (
+	_ unwindTableStatser = dwarfProfilerAdapter{}
+	_ unwindTableStatser = dwarfOffCPUProfilerAdapter{}
+	_ unwindTableStatser = (*gpuprofile.Profiler)(nil)
+)
 
 // followControl is the follow tracker's lifecycle, as the agent drives it.
 type followControl interface {
@@ -199,6 +211,15 @@ func (a *Agent) logFollowReport() {
 	r := a.followCtl.Report()
 	if a.gpuProfiler != nil {
 		r.GPUNotFollowed = a.gpuProfiler.Stats().NotFollowed
+	}
+	// Read before the profilers close, so a lease leaked by their own
+	// Close is not in it.
+	for _, p := range []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler} {
+		if u, ok := p.(unwindTableStatser); ok {
+			st := u.UnwindTableStats()
+			r.PoisonedCommits += st.PoisonedCommits
+			r.LeakedLeases += st.LeakedLeases
+		}
 	}
 	for _, line := range r.Lines() {
 		log.Printf("follow: %s", line)

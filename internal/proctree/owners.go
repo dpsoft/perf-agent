@@ -24,6 +24,10 @@ const ownerShards = 64
 type owner struct {
 	gen   Gen
 	epoch Epoch
+	// retired: the generation exited and its teardown ran, but some state
+	// it left (symbols kept for collect) is still there. It owns nothing:
+	// Current and Fenced ignore it. The next owner of the PID detaches it.
+	retired bool
 }
 
 type ownerShard struct {
@@ -92,7 +96,7 @@ func (o *Owners) Adopt(g Gen, detach func()) (Epoch, AdoptResult, error) {
 		return 0, AdoptStale, nil
 	}
 	own, had := s.m[g.TGID]
-	if had && own.gen == g {
+	if had && own.gen == g && !own.retired {
 		return own.epoch, AdoptSame, nil
 	}
 	e := o.newEpoch()
@@ -122,7 +126,7 @@ func (o *Owners) AcquireCurrent(pid uint32, detach func()) (Epoch, Gen, bool, er
 		return 0, Gen{}, false, nil
 	}
 	own, had := s.m[pid]
-	if had && own.gen == g {
+	if had && own.gen == g && !own.retired {
 		return own.epoch, g, true, nil
 	}
 	e := o.newEpoch()
@@ -163,7 +167,7 @@ func (o *Owners) Fenced(pid uint32, e Epoch, fn func() error) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	own, ok := s.m[pid]
-	if !ok || own.epoch != e {
+	if !ok || own.retired || own.epoch != e {
 		return false, nil
 	}
 	return true, fn()
@@ -180,11 +184,14 @@ func (o *Owners) Retire(g Gen, e Epoch, teardown func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	own, ok := s.m[g.TGID]
-	if !ok || own.gen != g || own.epoch != e {
+	if !ok || own.retired || own.gen != g || own.epoch != e {
 		return false
 	}
 	teardown()
-	delete(s.m, g.TGID)
+	// Kept as retired, not deleted: whatever teardown left for collect is
+	// detached by the PID's next owner, before that owner builds anything.
+	own.retired = true
+	s.m[g.TGID] = own
 	return true
 }
 
@@ -197,7 +204,10 @@ func (o *Owners) Current(pid uint32) (Gen, Epoch, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	own, ok := s.m[pid]
-	return own.gen, own.epoch, ok
+	if !ok || own.retired {
+		return Gen{}, 0, false
+	}
+	return own.gen, own.epoch, true
 }
 
 // QueryErrors counts failed authoritative queries.

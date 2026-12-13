@@ -59,3 +59,26 @@ func TestCacheFollowerRefusedWarmDoesNotPopulate(t *testing.T) {
 		t.Fatalf("signal %q", f.Signal())
 	}
 }
+
+// A PID retired with its cache kept is invalidated before a new generation
+// warms it: Warm does not refresh an existing entry.
+func TestCacheFollowerInvalidatesARetiredPIDBeforeANewOwnerWarms(t *testing.T) {
+	g1, g2 := Gen{TGID: 7, StartNS: 100}, Gen{TGID: 7, StartNS: 200}
+	cur := g1
+	o := NewOwners(func(uint32) (Gen, bool, error) { return cur, true, nil })
+	cache := &fakeCache{}
+	f := NewCacheFollower(cache, o)
+	if err := f.Added(Member{Gen: g1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Removed(g1); err != nil || len(cache.invalidated) != 0 {
+		t.Fatalf("retire: err %v invalidated %v", err, cache.invalidated)
+	}
+	cur = g2
+	if err := f.Added(Member{Gen: g2}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cache.invalidated) != 1 || len(cache.warmed) != 2 {
+		t.Fatalf("new owner: invalidated %v warmed %v, want one invalidation before the second warm", cache.invalidated, cache.warmed)
+	}
+}

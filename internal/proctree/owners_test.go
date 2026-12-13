@@ -238,3 +238,42 @@ func TestEpochsAreMonotoneAcrossReuse(t *testing.T) {
 		require.True(t, o.Retire(g, e, func() {}))
 	}
 }
+
+// A retired owner's symbol state is kept for collect, but a new generation
+// that takes the PID must not inherit it: Adopt and AcquireCurrent run the
+// full detach for a retired PID before the new epoch exists. The retired
+// owner itself is gone for Current and Fenced.
+var g3own = Gen{TGID: 7, StartNS: 300}
+
+func TestNewOwnerAfterRetireRunsTheFullDetach(t *testing.T) {
+	k := newFakeKernel()
+	k.set(g1)
+	o := NewOwners(k.current)
+	e1, _, err := o.Adopt(g1, func() { t.Fatal("first adoption detached") })
+	require.NoError(t, err)
+	require.True(t, o.Retire(g1, e1, func() {}))
+	_, _, ok := o.Current(g1.TGID)
+	require.False(t, ok, "a retired owner is still current")
+	ran, err := o.Fenced(g1.TGID, e1, func() error { return nil })
+	require.NoError(t, err)
+	require.False(t, ran, "a retired epoch passed its fence")
+	require.False(t, o.Retire(g1, e1, func() { t.Fatal("retired twice") }))
+
+	k.set(g2)
+	detached := 0
+	_, res, err := o.Adopt(g2, func() { detached++ })
+	require.NoError(t, err)
+	require.Equal(t, AdoptNew, res)
+	require.Equal(t, 1, detached, "the new owner inherited the retired owner's state")
+
+	// The same through AcquireCurrent, the GPU's path.
+	_, e2, _ := o.Current(g2.TGID)
+	require.True(t, o.Retire(g2, e2, func() {}))
+	k.set(g3own)
+	detached = 0
+	_, g, ok, err := o.AcquireCurrent(g3own.TGID, func() { detached++ })
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, g3own, g)
+	require.Equal(t, 1, detached)
+}

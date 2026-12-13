@@ -268,3 +268,26 @@ func TestRemovedRetiresWithoutTheFullDetach(t *testing.T) {
 		t.Fatalf("retired %d detached %d, want 1 and 0", retired.Load(), h.detached.Load())
 	}
 }
+
+// A new generation of a retired PID runs the full detach (dropping the kept
+// address cache and resolvers) before it builds anything.
+func TestNewOwnerOfARetiredPIDRunsTheFullDetach(t *testing.T) {
+	g1, g2 := proctree.Gen{TGID: 7, StartNS: 100}, proctree.Gen{TGID: 7, StartNS: 200}
+	h := newHarness(t, g1)
+	h.f.retire = func(uint32) {}
+	if err := h.f.Added(proctree.Member{Gen: g1}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.warmed.Load() == 1 })
+	if err := h.f.Removed(g1); err != nil {
+		t.Fatal(err)
+	}
+	h.setCurrent(g2)
+	if err := h.f.Added(proctree.Member{Gen: g2}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.warmed.Load() == 2 })
+	if h.detached.Load() != 1 {
+		t.Fatalf("detached %d times, want 1 before the new owner warmed", h.detached.Load())
+	}
+}

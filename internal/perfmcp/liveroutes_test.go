@@ -1156,6 +1156,12 @@ func TestHeavyRoutesAreBounded(t *testing.T) {
 	if ok.Load() == 0 {
 		t.Error("no export answered 200")
 	}
+	// A client can read a whole page before its handler returns and frees
+	// the slot, so the slots are free soon after, not at once.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(s.live.heavySlots) != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if n := len(s.live.heavySlots); n != 0 {
 		t.Errorf("%d slots still taken", n)
 	}

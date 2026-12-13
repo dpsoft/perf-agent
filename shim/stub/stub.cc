@@ -265,13 +265,14 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
         if (activation_unrecognised) {
             fprintf(stderr, "stub: activation_unrecognised=%s\n", activation_env);
         }
-        fprintf(stderr, "stub: activation=grant grant=%s\n", perfagent::grant_result_name(g));
+        fprintf(stderr, "stub: pid=%d activation=grant grant=%s\n", (int)getpid(),
+                perfagent::grant_result_name(g));
         if (g != perfagent::kGrantGranted) {
             usleep((useconds_t)launches * period_us);
             return;
         }
     } else {
-        fprintf(stderr, "stub: activation=always grant=n/a\n");
+        fprintf(stderr, "stub: pid=%d activation=always grant=n/a\n", (int)getpid());
     }
 
     // The tier, read FIRST and from the same parser the CUPTI adapter uses

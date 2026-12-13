@@ -708,3 +708,20 @@ func TestHealthListCappedAt64(t *testing.T) {
 		t.Fatalf("detail line\n got %s\nwant %s", lines[1], want)
 	}
 }
+
+// A health record is sent only by a worker granted in grant mode, after its
+// CUPTI started: proof of activation, like a valid execution. It adopts an
+// unknown lifetime (keeping its one charge), so a restarted collector lists
+// the worker's health.
+func TestHealthRecordAdoptsUnknown(t *testing.T) {
+	l := New(Limit{Count: 4}, 16)
+	_ = l.Bootstrap(key(1), true)
+	l.Health(key(1), HealthCounters{EnableFailed: 1})
+	if !l.CFIAllowed(key(1)) {
+		t.Fatal("not adopted")
+	}
+	r := l.Snapshot(time.Now(), 30*time.Second)
+	if r.Adopted != 1 || r.Charged != 1 || len(r.Lifetimes) != 1 || r.Lifetimes[0].State != "unknown" {
+		t.Fatalf("adopted=%d charged=%d lifetimes=%+v", r.Adopted, r.Charged, r.Lifetimes)
+	}
+}

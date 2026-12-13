@@ -477,6 +477,11 @@ func (l *Ledger) healthAt(k Key, h HealthCounters, now time.Time) {
 	if h.EnableFailed > 0 && r.health.EnableFailed == 0 {
 		r.enableFailedAt = now
 	}
+	// Only a worker granted in grant mode sends health, and only once its
+	// CUPTI has started: as much proof of activation as a valid execution.
+	if r.state.unknownFamily() {
+		l.adoptLocked(r)
+	}
 	r.health.EnableFailed = max(r.health.EnableFailed, h.EnableFailed)
 	r.health.Enabled = max(r.health.Enabled, h.Enabled)
 	r.health.Execs = max(r.health.Execs, h.Execs)

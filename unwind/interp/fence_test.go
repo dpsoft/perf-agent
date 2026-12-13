@@ -186,3 +186,65 @@ func TestFirstFailureAndRetryFailureAreEachCountedOnce(t *testing.T) {
 		t.Fatalf("a retry ending stale fired the hook %d times, want 0", hook)
 	}
 }
+
+// switchableFence refuses once closed, whether or not anything publishes.
+type switchableFence struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (s *switchableFence) close() { s.mu.Lock(); s.closed = true; s.mu.Unlock() }
+func (s *switchableFence) fence(publish func() error) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, nil
+	}
+	return true, publish()
+}
+
+// Discovery failures that never reach a publication still belong to the
+// owner that started the enrolment: after a transition they are stale, not
+// counted and not logged.
+func TestFailuresAfterATransitionAreStaleOnEveryPath(t *testing.T) {
+	prev := retrySchedule
+	retrySchedule = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+	defer func() { retrySchedule = prev }()
+
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"retryable until exhausted", []step{stepRetryable}},
+		{"retry ends in a hard error", []step{stepRetryable, stepFail}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &scriptedModule{steps: tc.steps}
+			s := &Set{stop: make(chan struct{}), entries: []*entry{{mod: f}}}
+			hook := 0
+			s.SetRetryFailureHook(func(uint32, error) { hook++ })
+			var log logSink
+			sf := &switchableFence{}
+			if res := s.EnrollFenced(7, sf.fence, log.logf); !res.Retrying {
+				t.Fatalf("want a retry, got %+v", res)
+			}
+			sf.close() // the owner changes while discovery keeps failing
+			time.Sleep(60 * time.Millisecond)
+			s.Close()
+			if hook != 0 || log.has("REFUSED") || log.has("gave up") {
+				t.Fatalf("stale retry counted: hook %d, REFUSED %v, gave up %v", hook, log.has("REFUSED"), log.has("gave up"))
+			}
+		})
+	}
+
+	t.Run("first attempt fails after the owner changed", func(t *testing.T) {
+		f := &scriptedModule{steps: []step{stepFail}}
+		s := &Set{stop: make(chan struct{}), entries: []*entry{{mod: f}}}
+		defer s.Close()
+		var log logSink
+		res := s.EnrollFenced(7, refusing, log.logf)
+		if res.Err != nil || !res.Stale || log.has("REFUSED") {
+			t.Fatalf("a failure under a stale owner was reported: %+v, REFUSED %v", res, log.has("REFUSED"))
+		}
+	})
+}

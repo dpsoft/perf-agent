@@ -463,9 +463,15 @@ func (s *Set) EnrollFenced(pid uint32, fence Fence, logf func(format string, arg
 				res.Retrying = true
 				s.scheduleRetry(e, pid, fence, logf)
 			default:
-				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
-				if res.Err == nil {
-					res.Err = err
+				// A failure belongs to the owner that started the
+				// enrolment: reported only while that owner is current.
+				if !reportUnder(fence, func() {
+					logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+					if res.Err == nil {
+						res.Err = err
+					}
+				}) {
+					res.Stale = true
 				}
 			}
 			continue
@@ -481,9 +487,13 @@ func (s *Set) EnrollFenced(pid uint32, fence Fence, logf func(format string, arg
 		// handoff_ranges is keyed by binary, not by PID, so it is not
 		// fenced: it stays correct for every process running this image.
 		if err := s.installRange(e.mod.ID(), r); err != nil {
-			logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
-			if res.Err == nil {
-				res.Err = err
+			if !reportUnder(fence, func() {
+				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+				if res.Err == nil {
+					res.Err = err
+				}
+			}) {
+				res.Stale = true
 			}
 			continue
 		}
@@ -532,25 +542,41 @@ func (s *Set) scheduleRetry(e *entry, pid uint32, fence Fence, logf func(string,
 				if errors.Is(err, ErrStale) {
 					return // the owner changed: the new one enrols itself
 				}
-				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
-				s.reportRetryFailure(pid, err)
+				reportUnder(fence, func() {
+					logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+					s.reportRetryFailure(pid, err)
+				})
 				return
 			}
 			if !ok || len(r.Spans) == 0 {
 				return
 			}
 			if err := s.installRange(e.mod.ID(), r); err != nil {
-				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
-				s.reportRetryFailure(pid, err)
+				reportUnder(fence, func() {
+					logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+					s.reportRetryFailure(pid, err)
+				})
 				return
 			}
 			s.logInstalled(e, pid, r, logf)
 			return
 		}
-		logf("%s frames: pid %d: gave up after %s: no thread ever held interpreter state. "+
-			"Stacks stay native-only", e.mod.Name(), pid, retrySchedule[len(retrySchedule)-1])
-		s.reportRetryFailure(pid, fmt.Errorf("gave up after %s: %w", retrySchedule[len(retrySchedule)-1], ErrRetryable))
+		reportUnder(fence, func() {
+			logf("%s frames: pid %d: gave up after %s: no thread ever held interpreter state. "+
+				"Stacks stay native-only", e.mod.Name(), pid, retrySchedule[len(retrySchedule)-1])
+			s.reportRetryFailure(pid, fmt.Errorf("gave up after %s: %w", retrySchedule[len(retrySchedule)-1], ErrRetryable))
+		})
 	}()
+}
+
+// reportUnder runs report, a failure's log line and counter, only while the
+// enrolment's owner is still current. Discovery can fail without reaching a
+// publication, so it never consulted the fence; reporting through it keeps a
+// stale owner's failure from being counted against the new owner. It reports
+// whether the owner was current.
+func reportUnder(fence Fence, report func()) bool {
+	ok, _ := fence(func() error { report(); return nil })
+	return ok
 }
 
 func (s *Set) reportRetryFailure(pid uint32, err error) {

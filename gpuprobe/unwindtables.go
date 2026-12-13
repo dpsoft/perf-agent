@@ -594,8 +594,11 @@ func newPIDRegistry(reg pidRegistrar, capacity int) *pidRegistry {
 // already has tables for it. First sighting of an unknown PID queues its
 // registration; every sighting refreshes its LRU position.
 //
-// O(1) and never blocks: it is called from Consumer.applyBatch, on the
-// goroutine draining the ringbuf, once per batch.
+// It is called from Consumer.applyBatch, on the goroutine draining the
+// ringbuf, once per batch. Outside follow mode it is O(1) and never blocks.
+// In follow mode it first asks the tracker who owns pid, an authoritative
+// query of a few syscalls (about 4 us, BenchmarkCurrent), which at the
+// shim's 100 ms drain cadence is a few hundred per second at most.
 //
 // A nil registry (every unit test that builds a Consumer directly, and any
 // build where registration could not be set up) answers "no tables", which is

@@ -10,7 +10,7 @@ import (
 // requireTrackerCaps skips unless this process can load and attach the
 // tracker. It reads the permitted set, not the UID: a setcap'd test binary
 // runs unprivileged with the capabilities in its file.
-func requireTrackerCaps(t *testing.T) {
+func requireTrackerCaps(t testing.TB) {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		return

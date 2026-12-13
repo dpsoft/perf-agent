@@ -160,6 +160,12 @@ func (q *quotaState) watchBootstrapped(follow FollowSource, g proctree.Gen, k gp
 	if exhausted(err) {
 		return outOfDescriptors(err)
 	}
+	if errors.Is(err, unix.ESRCH) {
+		// No process holds the number any more: g, current a moment ago,
+		// has died. Charging it would hold a slot for the agent's life.
+		q.ledger.Released(k)
+		return nil
+	}
 	if err != nil {
 		return nil
 	}
@@ -169,7 +175,15 @@ func (q *quotaState) watchBootstrapped(follow FollowSource, g proctree.Gen, k gp
 		_ = unix.Close(fd)
 		return outOfDescriptors(errors.Join(cerr, xerr))
 	}
-	if cerr != nil || !ok || again != g || xerr != nil || exited {
+	// Confirmed death of g, whichever process the pidfd names: the one at
+	// the number has exited (g itself, or a later holder after g died), or
+	// the follow entry for g is gone or replaced (it is deleted at death).
+	if (xerr == nil && exited) || (cerr == nil && (!ok || again != g)) {
+		_ = unix.Close(fd)
+		q.ledger.Released(k)
+		return nil
+	}
+	if cerr != nil || xerr != nil {
 		_ = unix.Close(fd)
 		return nil
 	}

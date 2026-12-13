@@ -167,7 +167,10 @@ func (f *flakyFollow) Current(pid uint32) (proctree.Gen, bool, error) {
 	return g, ok, err
 }
 
-func TestBootstrapGenerationChangeLeavesUnwatched(t *testing.T) {
+// The follow entry for the generation being accounted was replaced between
+// the two reads: an entry is replaced only when its process died (exec
+// keeps the generation), so the lifetime is released, not charged for life.
+func TestBootstrapGenerationChangeIsDeath(t *testing.T) {
 	a := sleeper(t)
 	pa := uint32(a.Process.Pid) //nolint:gosec // a pid fits
 	withQuotaSeams(t, func(uint32) (bool, error) { return true, nil }, nil)
@@ -176,9 +179,24 @@ func TestBootstrapGenerationChangeLeavesUnwatched(t *testing.T) {
 	q, err := startTestQuota(t, quotaCfg(t, f, 16))
 	require.NoError(t, err)
 	r := q.ledger.Snapshot(time.Now(), time.Minute)
-	assert.Equal(t, 1, r.Charged, "a worker whose watch could not be validated stays charged")
-	assert.Equal(t, 1, r.UnwatchedCharged)
+	assert.Zero(t, r.Charged)
+	assert.EqualValues(t, 1, r.ReleasedDead)
 	assert.Zero(t, q.watch.Len())
+}
+
+// A follow query that errors during validation cannot tell: the worker stays
+// charged, unwatched.
+func TestBootstrapValidationErrorLeavesUnwatched(t *testing.T) {
+	a := sleeper(t)
+	pa := uint32(a.Process.Pid) //nolint:gosec // a pid fits
+	withQuotaSeams(t, func(uint32) (bool, error) { return true, nil }, nil)
+	f := &exhaustingFollow{grantFollow: *newGrantFollow(), pid: pa, after: 1, err: unix.EIO}
+	f.follow(pa, 5)
+	q, err := startTestQuota(t, quotaCfg(t, f, 16))
+	require.NoError(t, err)
+	r := q.ledger.Snapshot(time.Now(), time.Minute)
+	assert.Equal(t, 1, r.Charged)
+	assert.Equal(t, 1, r.UnwatchedCharged)
 }
 
 func TestBootstrapUnreadableMapsChargesUnknown(t *testing.T) {
@@ -382,4 +400,40 @@ func TestQuotaReportShowsDroppedRequests(t *testing.T) {
 	lines := strings.Join(q.report().Lines(), "\n")
 	assert.Contains(t, lines, "gpu_grant: requests=0 dropped=1 malformed=0 accept_retries=0 denied_unbound=0 watch_errors=0 last_error=")
 	assert.Contains(t, lines, "is not followed")
+}
+
+// A worker that died while the bootstrap was accounting for it is not
+// charged: its pidfd reads exited for the generation just validated, or the
+// number has no process at all. Charging it would hold a slot for the
+// agent's whole life.
+func TestBootstrapWorkerDeadDuringAccountingIsNotCharged(t *testing.T) {
+	t.Run("zombie", func(t *testing.T) {
+		cmd := exec.Command("sleep", "60")
+		require.NoError(t, cmd.Start())
+		pz := uint32(cmd.Process.Pid) //nolint:gosec // a pid fits
+		require.NoError(t, cmd.Process.Kill())
+		// Dead but not yet reaped: pidfd_open works and reads exited.
+		require.Eventually(t, func() bool {
+			b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pz))
+			return strings.Contains(string(b), ") Z ")
+		}, 5*time.Second, 10*time.Millisecond)
+		t.Cleanup(func() { _ = cmd.Wait() })
+		withQuotaSeams(t, func(uint32) (bool, error) { return true, nil }, nil)
+		f := newGrantFollow()
+		f.follow(pz, 5)
+		q, err := startTestQuota(t, quotaCfg(t, f, 16))
+		require.NoError(t, err)
+		r := q.report()
+		assert.Zero(t, r.Charged, "a dead worker holds a slot")
+		assert.EqualValues(t, 1, r.ReleasedDead)
+	})
+	t.Run("gone", func(t *testing.T) {
+		withQuotaSeams(t, func(uint32) (bool, error) { return true, nil },
+			func(int) (int, error) { return -1, unix.ESRCH })
+		f := newGrantFollow()
+		f.follow(424242, 5)
+		q, err := startTestQuota(t, quotaCfg(t, f, 16))
+		require.NoError(t, err)
+		assert.Zero(t, q.report().Charged, "a worker with no process holds a slot")
+	})
 }

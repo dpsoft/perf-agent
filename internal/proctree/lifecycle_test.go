@@ -187,7 +187,6 @@ func gone(pid int) bool {
 	return len(rest) > 0 && rest[0] == 'Z'
 }
 
-const evOverflow = 4
 
 type proctreeEvent = proctreeProctreeEvent
 

@@ -2368,8 +2368,8 @@ func (c *Consumer) applyBatch(b batch) {
 	// gets GPU CFI, and a valid execution may adopt an unknown first.
 	if c.quota == nil {
 		c.unwind.note(b.PID)
-	} else if c.quota.observeLocked(&c.stats, b) {
-		c.unwind.note(b.PID)
+	} else if gen, ok := c.quota.observeLocked(&c.stats, b); ok {
+		c.unwind.noteGen(b.PID, gen)
 	}
 
 	// A held launch is only ever waiting for a sampled record, and the

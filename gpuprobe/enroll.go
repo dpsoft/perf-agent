@@ -16,6 +16,8 @@ import (
 	"kernel.org/pub/linux/libs/security/libcap/cap"
 
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
+	"github.com/dpsoft/perf-agent/internal/pidfd"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 )
 
 // The consumer half of the startup rendezvous. shim/core/enroll.h is the
@@ -394,12 +396,13 @@ type enrollListener struct {
 	// spend the single serving goroutine. Touched only from serve().
 	admit *enrollAdmission
 
-	// quota and keyOf are set in quota mode only. Every client is still
-	// served as today; the ledger records how it relates to the grants, and
-	// an unknown lifetime that enrolls is adopted (its CFI is installed, its
-	// charge unchanged).
-	quota *gpuquota.Ledger
-	keyOf func(pid uint32) (gpuquota.Key, bool)
+	// quota and follow are set in quota mode only. Each client is bound to
+	// its own lifetime through the peer pidfd, classified against the
+	// grants, and its CFI registered for that lifetime only; a client that
+	// cannot be bound is refused with no registry work. An unknown lifetime
+	// that enrolls is adopted (its CFI is installed, its charge unchanged).
+	quota  *gpuquota.Ledger
+	follow FollowSource
 
 	wg sync.WaitGroup
 
@@ -531,19 +534,24 @@ func (l *enrollListener) handle(conn *net.UnixConn) {
 		return
 	}
 
+	var quotaGen *proctree.Gen
 	if l.quota != nil {
-		if k, ok := l.keyOf(pid); ok {
-			switch l.quota.Enroll(k) {
-			case gpuquota.EnrollNoncompliant:
-				l.mu.Lock()
-				l.stats.noncompliant++
-				l.mu.Unlock()
-			case gpuquota.EnrollAdopted:
-				l.mu.Lock()
-				l.stats.adopted++
-				l.mu.Unlock()
-			}
+		gen, why := l.bindPeer(conn, pid)
+		if why != "" {
+			l.refuse(conn, why)
+			return
 		}
+		switch l.quota.Enroll(gpuquota.Key{TGID: gen.TGID, StartNS: gen.StartNS}) {
+		case gpuquota.EnrollNoncompliant:
+			l.mu.Lock()
+			l.stats.noncompliant++
+			l.mu.Unlock()
+		case gpuquota.EnrollAdopted:
+			l.mu.Lock()
+			l.stats.adopted++
+			l.mu.Unlock()
+		}
+		quotaGen = &gen
 	}
 
 	l.mu.Lock()
@@ -553,7 +561,15 @@ func (l *enrollListener) handle(conn *net.UnixConn) {
 	// The compile. The producer is blocked in its own init for the whole of
 	// it, which is the point: nothing it does can reach a probe until the
 	// reply below goes out.
-	outcome, rerr := l.reg.enroll(pid)
+	var (
+		outcome enrollOutcome
+		rerr    error
+	)
+	if quotaGen != nil {
+		outcome, rerr = l.reg.enrollGen(pid, *quotaGen)
+	} else {
+		outcome, rerr = l.reg.enroll(pid)
+	}
 	switch outcome {
 	case enrollInstalled, enrollAlreadyHeld:
 		l.mu.Lock()
@@ -575,6 +591,34 @@ func (l *enrollListener) handle(conn *net.UnixConn) {
 		l.mu.Unlock()
 		l.reply(conn, enrollReplyRefused)
 	}
+}
+
+// bindPeer names the connecting process's own followed lifetime in quota
+// mode: its pidfd (taken by the kernel at connect), the same process as the
+// SO_PEERCRED pid, followed, and still alive after the follow lookup, so the
+// lookup describes it and not a later holder of the number. A non-empty
+// reason means it could not be bound.
+func (l *enrollListener) bindPeer(conn *net.UnixConn, pid uint32) (proctree.Gen, string) {
+	fd, err := pidfd.Peer(conn)
+	if err != nil {
+		return proctree.Gen{}, "peer pidfd: " + err.Error()
+	}
+	defer func() { _ = unix.Close(fd) }()
+	tgid, err := pidfd.TGID(fd)
+	if err != nil {
+		return proctree.Gen{}, fmt.Sprintf("pid %d: peer identity: %v", pid, err)
+	}
+	if uint32(tgid) != pid { //nolint:gosec // a positive pid fits
+		return proctree.Gen{}, fmt.Sprintf("peer pidfd names pid %d, credentials say %d", tgid, pid)
+	}
+	gen, followed, err := l.follow.Current(pid)
+	if err != nil || !followed {
+		return proctree.Gen{}, fmt.Sprintf("pid %d is not followed", pid)
+	}
+	if exited, err := pidfd.Exited(fd); err != nil || exited {
+		return proctree.Gen{}, fmt.Sprintf("pid %d exited before its enrolment was bound", pid)
+	}
+	return gen, ""
 }
 
 // refuse turns a connection away without registering anything: it is not a

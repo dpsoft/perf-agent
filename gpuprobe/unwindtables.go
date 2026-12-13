@@ -334,7 +334,10 @@ type unwindStats struct {
 	requestsDropped      uint64
 	releaseFailed        uint64
 	binariesAttached     uint64
-	lastErr              string
+	// genMismatch counts quota-mode registrations refused because the owner
+	// captured was not the generation that was authorized.
+	genMismatch uint64
+	lastErr     string
 }
 
 // enrollOutcome is what the rendezvous decided for one connecting producer.
@@ -485,10 +488,25 @@ func (r *pidRegistry) detachPID(pid uint32) {
 // mode every PID is its own owner. Never call it holding r.mu: a
 // transition's detach takes r.mu under the owner lock.
 func (r *pidRegistry) ownerFor(pid uint32) (proctree.Epoch, bool) {
+	return r.ownerForGen(pid, nil)
+}
+
+// ownerForGen is ownerFor for a caller that was authorized for one
+// generation (quota mode): the owner it captures must be exactly want, or
+// nothing is registered. Without this, a number that changed hands between
+// the authorization and the capture would register the new lifetime on the
+// old one's grant.
+func (r *pidRegistry) ownerForGen(pid uint32, want *proctree.Gen) (proctree.Epoch, bool) {
 	if r.owners == nil {
 		return 0, true
 	}
-	e, _, ok, err := r.owners.AcquireCurrent(pid, func() { r.detach(pid) })
+	e, g, ok, err := r.owners.AcquireCurrent(pid, func() { r.detach(pid) })
+	if err == nil && ok && want != nil && g != *want {
+		r.mu.Lock()
+		r.stats.genMismatch++
+		r.mu.Unlock()
+		return 0, false
+	}
 	if err != nil {
 		if r.fail != nil {
 			r.fail()
@@ -603,14 +621,20 @@ func newPIDRegistry(reg pidRegistrar, capacity int) *pidRegistry {
 // A nil registry (every unit test that builds a Consumer directly, and any
 // build where registration could not be set up) answers "no tables", which is
 // the truth and makes StacksWalkedNoTables count rather than lie.
-func (r *pidRegistry) note(pid uint32) bool {
+func (r *pidRegistry) note(pid uint32) bool { return r.noteWith(pid, nil) }
+
+// noteGen is note for one authorized generation: nothing is queued unless
+// the owner it captures is gen. See ownerForGen.
+func (r *pidRegistry) noteGen(pid uint32, gen proctree.Gen) bool { return r.noteWith(pid, &gen) }
+
+func (r *pidRegistry) noteWith(pid uint32, want *proctree.Gen) bool {
 	if r == nil || pid == 0 {
 		return false
 	}
 	// In follow mode the owner is taken on every batch: a cached entry may
 	// belong to an earlier lifetime of the PID that no lifecycle callback
 	// has retired yet. Outside follow mode this is free.
-	epoch, followed := r.ownerFor(pid)
+	epoch, followed := r.ownerForGen(pid, want)
 	if !followed {
 		return false
 	}
@@ -799,13 +823,20 @@ func (r *pidRegistry) rememberEnrolledLocked(pid uint32) {
 //
 // The entry is marked enrolled either way, so a later walk that still finds
 // no tables is counted as the contradiction it is.
-func (r *pidRegistry) enroll(pid uint32) (enrollOutcome, error) {
+func (r *pidRegistry) enroll(pid uint32) (enrollOutcome, error) { return r.enrollWith(pid, nil) }
+
+// enrollGen is enroll for one authorized generation. See ownerForGen.
+func (r *pidRegistry) enrollGen(pid uint32, gen proctree.Gen) (enrollOutcome, error) {
+	return r.enrollWith(pid, &gen)
+}
+
+func (r *pidRegistry) enrollWith(pid uint32, want *proctree.Gen) (enrollOutcome, error) {
 	if r == nil || pid == 0 {
 		return enrollFailed, errors.New("gpuprobe: no unwind registry")
 	}
-	epoch, followed := r.ownerFor(pid)
+	epoch, followed := r.ownerForGen(pid, want)
 	if !followed {
-		return enrollFailed, errors.New("gpuprobe: pid is not followed")
+		return enrollFailed, errors.New("gpuprobe: pid is not followed, or not the authorized generation")
 	}
 	var (
 		done    bool

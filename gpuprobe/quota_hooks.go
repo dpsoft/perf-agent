@@ -5,6 +5,7 @@ import (
 
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 )
 
 // quotaHooks is what the consumer's batch path consults in quota mode.
@@ -16,14 +17,15 @@ type quotaHooks struct {
 }
 
 // observeLocked feeds a batch's health evidence to the ledger and reports
-// whether the batch's process may get GPU CFI. A valid execution is
-// recorded before the answer, so it can adopt an unknown lifetime in the
-// same batch. Caller holds the consumer's mu.
-func (q *quotaHooks) observeLocked(st *Stats, b batch) bool {
+// the generation the batch is accounted to and whether that generation may
+// get GPU CFI. A valid execution is recorded before the answer, so it can
+// adopt an unknown lifetime in the same batch. Registration must then be
+// bound to the returned generation. Caller holds the consumer's mu.
+func (q *quotaHooks) observeLocked(st *Stats, b batch) (proctree.Gen, bool) {
 	k, ok := q.keyOf(b.PID)
 	if !ok {
 		st.QuotaKeyMisses++
-		return false
+		return proctree.Gen{}, false
 	}
 	switch b.Kind {
 	case kindLaunch:
@@ -38,7 +40,7 @@ func (q *quotaHooks) observeLocked(st *Stats, b batch) bool {
 			}
 		}
 	}
-	return q.ledger.CFIAllowed(k)
+	return proctree.Gen{TGID: k.TGID, StartNS: k.StartNS}, q.ledger.CFIAllowed(k)
 }
 
 // healthLocked hands a producer's health report to the ledger. Caller holds

@@ -74,6 +74,12 @@ func runGrantHelper(v string) int {
 		}
 		waitStdin()
 		return 0
+	case mode == "enrollexit":
+		// Connect to the enroll endpoint and exit without waiting.
+		if _, err := net.Dial("unix", addr); err != nil {
+			return 3
+		}
+		return 0
 	case mode == "askexit":
 		c, err := net.Dial("unix", addr)
 		if err != nil {

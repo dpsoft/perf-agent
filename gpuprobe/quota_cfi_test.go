@@ -1,12 +1,16 @@
 package gpuprobe
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
@@ -19,7 +23,7 @@ func keyAtGen1(pid uint32) (gpuquota.Key, bool) {
 	return gpuquota.Key{TGID: pid, StartNS: 1}, true
 }
 
-func quotaFollower(t *testing.T, f *fakeRegistrar, allowed func(uint32) bool) (*gpuFollower, *pidRegistry) {
+func quotaFollower(t *testing.T, f *fakeRegistrar, allowed func(proctree.Gen) bool) (*gpuFollower, *pidRegistry) {
 	t.Helper()
 	r := testRegistry(t, f, 8)
 	owners := proctree.NewOwners(func(pid uint32) (proctree.Gen, bool, error) {
@@ -32,7 +36,7 @@ func quotaFollower(t *testing.T, f *fakeRegistrar, allowed func(uint32) bool) (*
 
 func TestQuotaFollowerSkipsCFIForDormantWorker(t *testing.T) {
 	f := newFakeRegistrar()
-	g, _ := quotaFollower(t, f, func(uint32) bool { return false })
+	g, _ := quotaFollower(t, f, func(proctree.Gen) bool { return false })
 	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 41, StartNS: 1}}))
 	require.NoError(t, g.Exec(proctree.Member{Gen: proctree.Gen{TGID: 41, StartNS: 1}}))
 	time.Sleep(100 * time.Millisecond)
@@ -41,7 +45,7 @@ func TestQuotaFollowerSkipsCFIForDormantWorker(t *testing.T) {
 
 func TestQuotaFollowerRegistersGrantedWorker(t *testing.T) {
 	f := newFakeRegistrar()
-	g, r := quotaFollower(t, f, func(pid uint32) bool { return pid == 42 })
+	g, r := quotaFollower(t, f, func(gen proctree.Gen) bool { return gen.TGID == 42 })
 	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 42, StartNS: 1}}))
 	eventuallyReady(t, r, 42)
 	assert.Equal(t, []uint32{42}, f.registeredPIDs())
@@ -63,7 +67,7 @@ func quotaEnroll(t *testing.T, ledger *gpuquota.Ledger) (*enrollListener, string
 	r := testRegistry(t, newFakeRegistrar(), 8)
 	l, err := buildEnrollListener(Config{ShimPath: shim, PID: os.Getpid() + 1, Follow: newFakeFollow(uint32(os.Getpid()))}, r)
 	require.NoError(t, err)
-	l.quota, l.keyOf = ledger, keyAtGen1
+	l.quota, l.follow = ledger, newFakeFollow(uint32(os.Getpid()))
 	l.start()
 	t.Cleanup(func() { _ = l.close() })
 	return l, shim
@@ -229,4 +233,109 @@ func TestQuotaHealthReachesTheLedger(t *testing.T) {
 	require.Len(t, r.Lifetimes, 1)
 	assert.EqualValues(t, 1, r.Lifetimes[0].EnableFailed)
 	assert.EqualValues(t, 1, c.Stats().HealthRecords)
+}
+
+// The quota check passed for G1, then the number became G2 before the
+// registry captured its owner: G2 must get no CFI on G1's authorization.
+func TestNoteGenRefusesAnotherGeneration(t *testing.T) {
+	r, reg, k, _ := followRegistry(t, 0)
+	const pid = 9
+	k.set(proctree.Gen{TGID: pid, StartNS: 2}) // the kernel already says G2
+	require.False(t, r.noteGen(pid, proctree.Gen{TGID: pid, StartNS: 1}))
+	time.Sleep(50 * time.Millisecond)
+	_, _, ok := entryOf(r, pid)
+	require.False(t, ok, "an entry was created for a generation that was not authorized")
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	require.Empty(t, reg.installs[pid])
+}
+
+func TestNoteGenRegistersTheAuthorizedGeneration(t *testing.T) {
+	r, _, k, _ := followRegistry(t, 0)
+	const pid = 10
+	k.set(proctree.Gen{TGID: pid, StartNS: 1})
+	r.noteGen(pid, proctree.Gen{TGID: pid, StartNS: 1})
+	eventuallyReady(t, r, pid)
+}
+
+func TestQuotaBatchForAReplacedGenerationQueuesNoCFI(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	g1 := gpuquota.Key{TGID: 792, StartNS: 1}
+	require.Equal(t, gpuquota.StepReserved, ledger.Begin(g1).Kind)
+	require.Equal(t, byte('G'), ledger.Attach(g1, true).Reply)
+	c, _, _ := stackConsumer(t, &recordingSink{}, Config{})
+	r, reg, k, _ := followRegistry(t, 8)
+	c.unwind = r
+	// keyOf answers G1 (the batch's authorization); the registry's owner
+	// query, a moment later, answers G2.
+	c.quota = &quotaHooks{ledger: ledger, keyOf: keyAtGen1}
+	k.set(proctree.Gen{TGID: 792, StartNS: 2})
+	apply(t, c, launchBatchWith(792, 1))
+	time.Sleep(50 * time.Millisecond)
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	require.Empty(t, reg.installs[792], "G2 got CFI on G1's grant")
+}
+
+func TestQuotaFollowerPassesTheMemberGeneration(t *testing.T) {
+	r, reg, k, owners := followRegistry(t, 8)
+	var asked []proctree.Gen
+	g := &gpuFollower{owners: owners, registry: r, mapsShim: func(uint32) bool { return true },
+		cfiAllowed: func(gen proctree.Gen) bool { asked = append(asked, gen); return true }}
+	k.set(proctree.Gen{TGID: 11, StartNS: 7})
+	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 11, StartNS: 7}}))
+	require.Equal(t, []proctree.Gen{{TGID: 11, StartNS: 7}}, asked, "eligibility is judged for the member's own generation")
+	eventuallyReady(t, r, 11)
+	_ = reg
+}
+
+// quotaEnrollFollow is an enroll listener in quota mode bound through the
+// peer pidfd and follow, not started.
+func quotaEnrollFollow(t *testing.T, ledger *gpuquota.Ledger, follow FollowSource) (*enrollListener, *fakeRegistrar) {
+	t.Helper()
+	shim := selfExe(t)
+	f := newFakeRegistrar()
+	r := testRegistry(t, f, 8)
+	l, err := buildEnrollListener(Config{ShimPath: shim, PID: os.Getpid() + 1, Follow: &followAll{}}, r)
+	require.NoError(t, err)
+	l.quota, l.follow = ledger, follow
+	t.Cleanup(func() { _ = l.close() })
+	return l, f
+}
+
+func TestQuotaEnrollKeyFailureRegistersNothing(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	self := gpuquota.Key{TGID: uint32(os.Getpid()), StartNS: 1}
+	require.NoError(t, ledger.Bootstrap(self, true))
+	l, f := quotaEnrollFollow(t, ledger, newGrantFollow()) // nothing followed
+	l.start()
+	assert.Equal(t, byte(enrollReplyRefused), dialEnroll(t, selfExe(t)))
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, f.registeredPIDs(), "a quota enroll without a bound lifetime did registry work")
+	assert.False(t, ledger.CFIAllowed(self), "the unknown was adopted without a bound lifetime")
+}
+
+func TestQuotaEnrollExitedPeerDoesNotAdoptTheReplacement(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	follow := newGrantFollow()
+	l, f := quotaEnrollFollow(t, ledger, follow)
+	c := startGrantClient(t, "enrollexit", l.address())
+	require.NoError(t, c.cmd.Wait()) // connected, then exited and reaped
+	// The number now names a replacement lifetime, which is an unadopted
+	// unknown in the ledger and maps the shim (a /proc fixture, so the maps
+	// check passes and only the pidfd binding stands between the dead
+	// peer's request and the replacement).
+	follow.follow(c.pid(), 2)
+	proc := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(proc, strconv.Itoa(int(c.pid()))), 0o755))
+	line := fmt.Sprintf("7f0000000000-7f0000001000 r-xp 00000000 %x:%x %d /shim\n",
+		unix.Major(l.dev), unix.Minor(l.dev), l.ino)
+	require.NoError(t, os.WriteFile(filepath.Join(proc, strconv.Itoa(int(c.pid())), "maps"), []byte(line), 0o644))
+	l.procRoot = proc
+	repl := gpuquota.Key{TGID: c.pid(), StartNS: 2}
+	require.NoError(t, ledger.Bootstrap(repl, true))
+	l.start()
+	require.Eventually(t, func() bool { return l.snapshot().refused >= 1 }, 5*time.Second, 10*time.Millisecond)
+	assert.False(t, ledger.CFIAllowed(repl), "the replacement was adopted by a dead peer's enroll")
+	assert.Empty(t, f.registeredPIDs())
 }

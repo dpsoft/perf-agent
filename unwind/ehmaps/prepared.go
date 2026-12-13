@@ -13,6 +13,12 @@ import (
 // table either state may reference is kept until Detach.
 var ErrPartialCommit = errors.New("ehmaps: pid mappings partially committed; entries removed")
 
+// ErrSuperseded refuses a full install whose /proc snapshot predates a
+// commit made since for the same PID (an mmap append in the same epoch):
+// replacing would drop that commit's rows. Nothing was touched; release the
+// preparation and build again.
+var ErrSuperseded = errors.New("ehmaps: pid mappings changed since this preparation was taken")
+
 type preparedState uint8
 
 const (
@@ -32,6 +38,8 @@ type Prepared struct {
 	tableIDs map[uint64]struct{}
 	paths    []string
 	state    preparedState
+	baseRev  uint64 // the PID's mapping revision when the snapshot was read
+	snapshot bool   // PrepareAll: the whole address space as of baseRev
 }
 
 // PrepareOne builds the mappings of one binary of pid under a new lease.
@@ -53,11 +61,17 @@ func (t *PIDTracker) PrepareAll(pid uint32) (*Prepared, error) {
 	if t.store == nil {
 		return nil, fmt.Errorf("prepare pid=%d: tracker has no table store", pid)
 	}
+	// The revision is read before the maps: a commit landing after this
+	// point makes the snapshot stale and the install refuses it.
+	t.mu.Lock()
+	rev := t.rev[pid]
+	t.mu.Unlock()
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
 	if err != nil {
 		return nil, fmt.Errorf("read /proc/%d/maps: %w", pid, err)
 	}
 	p := t.newPrepared(pid)
+	p.snapshot, p.baseRev = true, rev
 	seen := map[string]struct{}{}
 	var firstErr error
 	for line := range strings.SplitSeq(string(data), "\n") {
@@ -116,7 +130,10 @@ func execMapping(line string) (path string, start, limit uint64, ok bool) {
 }
 
 func (t *PIDTracker) newPrepared(pid uint32) *Prepared {
-	return &Prepared{t: t, pid: pid, lease: t.store.NewLease(), tableIDs: map[uint64]struct{}{}}
+	t.mu.Lock()
+	rev := t.rev[pid]
+	t.mu.Unlock()
+	return &Prepared{t: t, pid: pid, lease: t.store.NewLease(), tableIDs: map[uint64]struct{}{}, baseRev: rev}
 }
 
 func (p *Prepared) add(binPath, openPath string) error {
@@ -174,6 +191,14 @@ func (t *PIDTracker) install(p *Prepared, appendRows bool) error {
 		return fmt.Errorf("install pid=%d: preparation is not open", p.pid)
 	}
 	t.mu.Lock()
+	// A whole-process snapshot older than the PID's last commit would drop
+	// what that commit added (a same-epoch mmap append). An append keeps the
+	// current rows, and a single binary's preparation replaces only what it
+	// covers, so only a snapshot is checked.
+	if !appendRows && p.snapshot && p.baseRev != t.rev[p.pid] {
+		t.mu.Unlock()
+		return ErrSuperseded
+	}
 	old := t.perPID[p.pid]
 	rows := p.mappings
 	if appendRows && old != nil {
@@ -182,6 +207,9 @@ func (t *PIDTracker) install(p *Prepared, appendRows bool) error {
 	res, err := commitPIDMappings(PopulatePIDMappingsArgs{
 		PID: p.pid, Mappings: rows, OuterMap: t.pidMappings, LengthMap: t.pidMapLens,
 	})
+	if res == committed || res == poisoned {
+		t.rev[p.pid]++
+	}
 	switch res {
 	case committed:
 		var released *pidState

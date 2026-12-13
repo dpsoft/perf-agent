@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dpsoft/perf-agent/internal/proctree"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 )
 
 type fakePrepared struct {
@@ -26,6 +27,7 @@ type fakeCFI struct {
 	prepareErr error
 	block      chan struct{}
 	entered    chan struct{}
+	supersede  int // the first N installs report ErrSuperseded
 }
 
 func (f *fakeCFI) prepareAll(pid uint32) (preparedCFI, error) {
@@ -47,6 +49,11 @@ func (f *fakeCFI) prepareAll(pid uint32) (preparedCFI, error) {
 
 func (f *fakeCFI) install(p preparedCFI) error {
 	f.mu.Lock()
+	if f.supersede > 0 {
+		f.supersede--
+		f.mu.Unlock()
+		return ehmaps.ErrSuperseded
+	}
 	f.installed = append(f.installed, p.(*fakePrepared).pid)
 	f.mu.Unlock()
 	return nil
@@ -219,5 +226,26 @@ func TestOwnerFenceAdmitsOnlyOwnedPIDs(t *testing.T) {
 	ran, err := of.Fenced(7, uint64(e)+1, func() error { return nil })
 	if ran || err != nil {
 		t.Fatal("a stale epoch ran")
+	}
+}
+
+// A full build superseded by a same-epoch mmap commit is released and built
+// again from a fresh snapshot, without counting a failure.
+func TestSupersededBuildIsRebuilt(t *testing.T) {
+	g := proctree.Gen{TGID: 7, StartNS: 1}
+	h := newHarness(t, g)
+	h.cfi.supersede = 1
+	if err := h.f.Added(proctree.Member{Gen: g}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return h.warmed.Load() == 1 })
+	h.cfi.mu.Lock()
+	defer h.cfi.mu.Unlock()
+	if len(h.cfi.prepared) != 2 || h.cfi.prepared[0].released.Load() != 1 || len(h.cfi.installed) != 1 {
+		t.Fatalf("prepared %d (first released %d), installed %d; want a rebuild after the superseded one",
+			len(h.cfi.prepared), h.cfi.prepared[0].released.Load(), len(h.cfi.installed))
+	}
+	if h.failuresOf(proctree.SignalCFI) != 0 {
+		t.Fatal("a superseded build counted a failure")
 	}
 }

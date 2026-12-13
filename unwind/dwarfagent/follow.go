@@ -1,6 +1,7 @@
 package dwarfagent
 
 import (
+	"errors"
 	"sync"
 
 	"github.com/dpsoft/perf-agent/internal/proctree"
@@ -133,19 +134,32 @@ func (f *sessionFollower) Removed(g proctree.Gen) error {
 
 func (f *sessionFollower) Signal() proctree.Signal { return proctree.SignalCFI }
 
+// supersededRetries bounds the rebuilds of one job whose snapshot keeps
+// being overtaken by same-epoch mmap commits.
+const supersededRetries = 3
+
 func (f *sessionFollower) run() {
 	for job := range f.work {
+		f.build(job)
+	}
+}
+
+// build prepares and installs one job. A snapshot overtaken by a same-epoch
+// mmap commit (ErrSuperseded) is released and taken again, so the rows that
+// commit added are not replaced away; that is not a failure.
+func (f *sessionFollower) build(job cfiJob) {
+	for attempt := 0; ; attempt++ {
 		if f.isClosed() {
-			continue // dropped at close: nothing was built for it
+			return // dropped at close: nothing was built for it
 		}
 		p, err := f.cfi.prepareAll(job.pid)
 		if err != nil {
 			f.count(proctree.SignalCFI)
-			continue
+			return
 		}
 		if f.isClosed() {
 			_ = p.Release()
-			continue
+			return
 		}
 		installed, err := f.owners.Fenced(job.pid, job.e, func() error {
 			if err := f.cfi.install(p); err != nil {
@@ -157,9 +171,13 @@ func (f *sessionFollower) run() {
 		if !installed || err != nil {
 			_ = p.Release() // a no-op if a poisoned install kept it
 		}
+		if errors.Is(err, ehmaps.ErrSuperseded) && attempt+1 < supersededRetries {
+			continue
+		}
 		if err != nil {
 			f.count(proctree.SignalCFI)
 		}
+		return
 	}
 }
 

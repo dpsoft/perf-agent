@@ -372,3 +372,43 @@ func TestPoisonedCommitForgetsSeenBinaries(t *testing.T) {
 		t.Fatal("the binary was skipped as already seen although the poisoned commit removed its rows")
 	}
 }
+
+// A full snapshot taken before a same-epoch append must not replace it: the
+// install is refused as superseded and the appended rows and lease stay.
+func TestFullInstallSupersededByANewerAppendKeepsIt(t *testing.T) {
+	f := newInstallFixture(t)
+	if err := f.tr.Install(f.prepare(t)); err != nil {
+		t.Fatal(err)
+	}
+	full, err := f.tr.PrepareAll(f.pid) // the snapshot, taken first
+	if err != nil {
+		t.Fatalf("PrepareAll: %v", err)
+	}
+	appended := f.prepare(t) // a library mapped after the snapshot
+	if err := f.tr.InstallAppend(appended); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	lenAfterAppend, _ := f.mappingLength(t)
+	holdersAfterAppend := f.holders(t)
+
+	if err := f.tr.Install(full); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("the stale full install returned %v, want ErrSuperseded", err)
+	}
+	if n, _ := f.mappingLength(t); n != lenAfterAppend {
+		t.Fatalf("the append's rows were replaced: length %d, want %d", n, lenAfterAppend)
+	}
+	if err := full.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.holders(t); got != holdersAfterAppend-1 {
+		t.Fatalf("holders %d after releasing the superseded build, want %d (the append's lease kept)", got, holdersAfterAppend-1)
+	}
+
+	fresh, err := f.tr.PrepareAll(f.pid) // a rebuild after the append is current
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tr.Install(fresh); err != nil {
+		t.Fatalf("a current full install was refused: %v", err)
+	}
+}

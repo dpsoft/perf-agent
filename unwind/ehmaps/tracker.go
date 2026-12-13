@@ -31,6 +31,7 @@ type PIDTracker struct {
 	mu        sync.Mutex
 	perPID    map[uint32]*pidState
 	seen      map[uint32]map[string]struct{} // pid → binaries already attached; guarded by mu
+	rev       map[uint32]uint64              // pid → mapping revision, bumped by every commit and detach; guarded by mu
 	onNewExec func(pid uint32)               // nil → no hook; producer skips dispatch entirely
 
 	fence           OwnerFence // non-nil: follow mode owns PID lifecycles
@@ -64,6 +65,7 @@ func NewPIDTracker(store *TableStore, pidMappings, pidMapLengths *ebpf.Map) *PID
 		pidMapLens:  pidMapLengths,
 		perPID:      map[uint32]*pidState{},
 		seen:        map[uint32]map[string]struct{}{},
+		rev:         map[uint32]uint64{},
 	}
 }
 
@@ -226,6 +228,7 @@ func (t *PIDTracker) AttachCompileOnly(pid uint32, binPath, openPath string) err
 func (t *PIDTracker) Detach(pid uint32) error {
 	t.mu.Lock()
 	delete(t.seen, pid) // even with no state: a failed attach still marked its binary seen
+	t.rev[pid]++        // a snapshot taken before this detach is stale
 	st, ok := t.perPID[pid]
 	if !ok {
 		t.mu.Unlock()

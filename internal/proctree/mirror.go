@@ -364,6 +364,19 @@ func (m *mirror) currentMembers() []Member {
 	return out
 }
 
+// attach installs the subscribers and replays the current members to them.
+// Tombstones of generations that retired before any subscriber attached are
+// dropped without a Removed: no subscriber was ever told they were Added.
+func (m *mirror) attach(subs []Subscriber) {
+	m.tombs.Init()
+	clear(m.tombByGen)
+	clear(m.tombByPID)
+	m.subs = subs
+	if !m.frozen {
+		m.replayAdded()
+	}
+}
+
 // replayAdded delivers Added for every current member, in TGID order. A
 // subscriber that attaches after the mirror was seeded starts from it.
 func (m *mirror) replayAdded() {

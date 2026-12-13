@@ -252,3 +252,33 @@ func TestManyWorkersRetiredWithinOneTombstoneInterval(t *testing.T) {
 	require.GreaterOrEqual(t, len(seen), 4200)
 	p.step()
 }
+
+// A producer that keeps the queue full must not keep the loop in one drain:
+// a batch is bounded by what was queued when it started.
+func TestDrainBatchIsBoundedUnderContinuousRefill(t *testing.T) {
+	ch := make(chan event, 64)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case ch <- event{kind: evFork}:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	require.Eventually(t, func() bool { return len(ch) == cap(ch) }, time.Second, time.Millisecond)
+	done := make(chan int)
+	go func() {
+		n := 0
+		drainBatch(ch, func(event) { n++ })
+		done <- n
+	}()
+	select {
+	case n := <-done:
+		require.LessOrEqual(t, n, cap(ch))
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainBatch never returned under a continuously refilled queue")
+	}
+}

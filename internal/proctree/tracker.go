@@ -291,10 +291,7 @@ func (t *Tracker) Run() {
 	if t.state != stateLoaded {
 		return
 	}
-	t.mirror.subs = t.subs
-	if !t.mirror.frozen {
-		t.mirror.replayAdded()
-	}
+	t.mirror.attach(t.subs)
 	t.state = stateRunning
 	t.readerWG.Go(t.readRing)
 	go t.loop()
@@ -344,17 +341,18 @@ func (t *Tracker) loop() {
 	}
 }
 
+// drainBatch applies at most what was queued on ch when it started, so a
+// producer that keeps refilling ch cannot hold the loop away from its
+// commands.
+func drainBatch(ch chan event, apply func(event)) {
+	for range len(ch) {
+		apply(<-ch)
+	}
+}
+
 // tick drains what is queued, then reconciles against the kernel snapshot.
 func (t *Tracker) tick() {
-	for {
-		select {
-		case ev := <-t.eventCh:
-			t.mirror.apply(ev)
-			continue
-		default:
-		}
-		break
-	}
+	drainBatch(t.eventCh, t.mirror.apply)
 	t.reconcileOnce()
 	t.mirror.expire(time.Now())
 	t.publish()
@@ -377,9 +375,7 @@ func (t *Tracker) reconcileOnce() {
 // at that instant, then reconciles once more, all silently.
 func (t *Tracker) freezeNow() {
 	t.mirror.freeze()
-	for range len(t.eventCh) {
-		t.mirror.apply(<-t.eventCh)
-	}
+	drainBatch(t.eventCh, t.mirror.apply)
 	t.reconcileOnce()
 }
 

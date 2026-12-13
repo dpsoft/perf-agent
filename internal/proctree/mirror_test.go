@@ -396,3 +396,18 @@ func TestRetiredGenerationIsNotResurrectedAfterHistoryWraps(t *testing.T) {
 	_, member := m.members[a]
 	require.False(t, member)
 }
+
+// Generations that retired before any subscriber attached were never Added
+// to it, so attaching drops their tombstones without a Removed.
+func TestAttachDropsTombstonesNoSubscriberSaw(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	m := newMirror(clk.now, nil)
+	m.apply(fork(7, 100))
+	m.apply(exit(7, 100))
+	m.apply(fork(8, 100))
+	rec := &recorder{signal: SignalCFI}
+	m.attach([]Subscriber{rec})
+	clk.advance(10 * time.Second)
+	m.expire(clk.now())
+	require.Equal(t, []string{"added 8@100"}, rec.log)
+}

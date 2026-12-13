@@ -348,3 +348,27 @@ func TestExternalLifecycleDropsUnadmittedAndIgnoresForkExit(t *testing.T) {
 		t.Fatal("fork handling ran under the external lifecycle")
 	}
 }
+
+// A poisoned commit removes the PID's rows, so its binaries are no longer
+// installed: a later mmap of one of them must build again, not hit the
+// already-seen shortcut.
+func TestPoisonedCommitForgetsSeenBinaries(t *testing.T) {
+	f := newInstallFixture(t)
+	fence := &fakeFence{admitted: map[uint32]bool{f.pid: true}, epoch: map[uint32]uint64{f.pid: 1}}
+	f.tr.SetExternalLifecycle(fence)
+	if err := f.tr.Install(f.prepare(t)); err != nil {
+		t.Fatal(err)
+	}
+	prevLen, prevRestore := updateLength, restoreOuter
+	updateLength = func(*ebpf.Map, uint32, uint32) error { return errors.New("length update failed") }
+	restoreOuter = func(*ebpf.Map, uint32, *ebpf.Map) error { return errors.New("restore failed") }
+	if err := f.tr.Install(f.prepare(t)); !errors.Is(err, ErrPartialCommit) {
+		t.Fatalf("err %v, want ErrPartialCommit", err)
+	}
+	updateLength, restoreOuter = prevLen, prevRestore
+
+	f.tr.handleFencedMmap(MmapEventRecord{Kind: MmapEvent, PID: f.pid, TID: f.pid, Prot: 0x4, Filename: f.bin})
+	if n, ok := f.mappingLength(t); !ok || n == 0 {
+		t.Fatal("the binary was skipped as already seen although the poisoned commit removed its rows")
+	}
+}

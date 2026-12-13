@@ -213,6 +213,9 @@ func (t *PIDTracker) install(p *Prepared, appendRows bool) error {
 		st.mappings = nil
 		st.leases[p.lease] = p.tableIDs
 		st.poisoned = true
+		// The PID's rows are gone, so none of its binaries is installed
+		// any more; a later mmap of one must build again.
+		delete(t.seen, p.pid)
 		p.state = preparedInstalled
 		t.poisonedCommits++
 		t.mu.Unlock()

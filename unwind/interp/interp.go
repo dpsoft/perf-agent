@@ -179,6 +179,26 @@ type Driver interface {
 	InterpEnabled() bool
 }
 
+// Fence runs publish only while the enrolment's owner is still current. It
+// reports whether publish ran, and publish's error.
+type Fence func(publish func() error) (bool, error)
+
+// OpenFence always publishes: non-follow mode, where nothing changes owner.
+var OpenFence Fence = func(publish func() error) (bool, error) { return true, publish() }
+
+// ErrStale reports an enrolment whose process changed owner while it ran.
+// It is not a failure: the new owner enrols on its own.
+var ErrStale = errors.New("owner changed during enrolment")
+
+// EnrollResult is what one EnrollFenced call found. Err is the first error
+// of this call that is neither retryable nor stale; a retry that later fails
+// reports through the retry-failure hook instead, so every failure has
+// exactly one place that counts it.
+type EnrollResult struct {
+	Recognised, Claimed, Stale, Retrying bool
+	Err                                  error
+}
+
 // Module is one language's unwinder, bound to one driver.
 //
 // A module instance owns BPF maps, so there is one per driver session, built
@@ -208,7 +228,12 @@ type Module interface {
 	// A module that recognises a process but refuses it (wrong version, an ABI
 	// it declines to walk) returns ok true and a zero Range: the refusal is
 	// the module's to report, and the caller must not install a claim.
-	Enroll(pid uint32) (r Range, ok bool, err error)
+	//
+	// Every per-PID publication the module makes (its pid-keyed BPF rows,
+	// its symbol resolver) goes through fence. A fence that refuses means
+	// the process changed owner while the enrolment was in flight: the
+	// module publishes nothing and returns ok true with ErrStale.
+	Enroll(pid uint32, fence Fence) (r Range, ok bool, err error)
 	// Detach drops a process's per-PID state. PID reuse is why it exists: a
 	// recycled pid whose new occupant is a different build would otherwise be
 	// walked with the previous process's offsets.
@@ -245,6 +270,9 @@ func Registered() int {
 
 // Set is the modules attached to one driver.
 type Set struct {
+	// retryFailure, if set, hears of a retry that ended in a real failure.
+	retryFailure func(pid uint32, err error)
+
 	driver  Driver
 	entries []*entry
 	// stop closes when the Set does, so a retry in flight does not outlive
@@ -414,40 +442,67 @@ func loadModule(m Module, d Driver) (*ebpf.Collection, error) {
 // walk is unaffected, and a process no module claims simply produces
 // native-only stacks.
 func (s *Set) Enroll(pid uint32, logf func(format string, args ...any)) bool {
+	return s.EnrollFenced(pid, OpenFence, logf).Recognised
+}
+
+// EnrollFenced is Enroll with every per-PID publication behind fence. A
+// stale enrolment is neither logged as a refusal nor counted.
+func (s *Set) EnrollFenced(pid uint32, fence Fence, logf func(format string, args ...any)) EnrollResult {
+	var res EnrollResult
 	if s == nil {
-		return false
+		return res
 	}
-	found := false
 	for _, e := range s.entries {
-		r, ok, err := e.mod.Enroll(pid)
+		r, ok, err := e.mod.Enroll(pid, fence)
 		if err != nil {
-			if errors.Is(err, ErrRetryable) {
-				found = true
-				s.scheduleRetry(e, pid, logf)
-				continue
+			res.Recognised = true
+			switch {
+			case errors.Is(err, ErrStale):
+				res.Stale = true
+			case errors.Is(err, ErrRetryable):
+				res.Retrying = true
+				s.scheduleRetry(e, pid, fence, logf)
+			default:
+				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+				if res.Err == nil {
+					res.Err = err
+				}
 			}
-			logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
-			found = true
 			continue
 		}
 		if !ok {
 			continue
 		}
-		found = true
+		res.Recognised = true
 		if len(r.Spans) == 0 {
 			// Recognised but not claimed: the module reported why itself.
 			continue
 		}
+		// handoff_ranges is keyed by binary, not by PID, so it is not
+		// fenced: it stays correct for every process running this image.
 		if err := s.installRange(e.mod.ID(), r); err != nil {
 			logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+			if res.Err == nil {
+				res.Err = err
+			}
 			continue
 		}
+		res.Claimed = true
 		// Said out loud, because every other way of learning it needs
 		// capabilities: this is the claim the walker will look up, under the
 		// key it will compute, in the address space it reports rel_pc in.
 		s.logInstalled(e, pid, r, logf)
 	}
-	return found
+	return res
+}
+
+// SetRetryFailureHook is called when a retry goroutine ends in a failure
+// that is neither retryable nor stale. A first-attempt failure is reported
+// through EnrollResult.Err instead. Set before enrolling.
+func (s *Set) SetRetryFailureHook(fn func(pid uint32, err error)) {
+	if s != nil {
+		s.retryFailure = fn
+	}
 }
 
 // scheduleRetry asks one module again, later, on retrySchedule.
@@ -456,7 +511,7 @@ func (s *Set) Enroll(pid uint32, logf func(format string, args ...any)) bool {
 // profiler enrols and ends at the first success, at the end of the schedule, or
 // when the Set closes -- whichever comes first. It writes only through the same
 // installRange the first attempt would have used.
-func (s *Set) scheduleRetry(e *entry, pid uint32, logf func(string, ...any)) {
+func (s *Set) scheduleRetry(e *entry, pid uint32, fence Fence, logf func(string, ...any)) {
 	logf("%s frames: pid %d: no thread holds interpreter state yet (it is still starting up); "+
 		"retrying for %s", e.mod.Name(), pid, retrySchedule[len(retrySchedule)-1])
 	s.retries.Add(1)
@@ -469,12 +524,16 @@ func (s *Set) scheduleRetry(e *entry, pid uint32, logf func(string, ...any)) {
 				return
 			case <-time.After(time.Until(start.Add(at))):
 			}
-			r, ok, err := e.mod.Enroll(pid)
+			r, ok, err := e.mod.Enroll(pid, fence)
 			if err != nil {
 				if errors.Is(err, ErrRetryable) {
 					continue
 				}
+				if errors.Is(err, ErrStale) {
+					return // the owner changed: the new one enrols itself
+				}
 				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+				s.reportRetryFailure(pid, err)
 				return
 			}
 			if !ok || len(r.Spans) == 0 {
@@ -482,6 +541,7 @@ func (s *Set) scheduleRetry(e *entry, pid uint32, logf func(string, ...any)) {
 			}
 			if err := s.installRange(e.mod.ID(), r); err != nil {
 				logf("%s frames: pid %d: REFUSED: %v", e.mod.Name(), pid, err)
+				s.reportRetryFailure(pid, err)
 				return
 			}
 			s.logInstalled(e, pid, r, logf)
@@ -489,7 +549,14 @@ func (s *Set) scheduleRetry(e *entry, pid uint32, logf func(string, ...any)) {
 		}
 		logf("%s frames: pid %d: gave up after %s: no thread ever held interpreter state. "+
 			"Stacks stay native-only", e.mod.Name(), pid, retrySchedule[len(retrySchedule)-1])
+		s.reportRetryFailure(pid, fmt.Errorf("gave up after %s: %w", retrySchedule[len(retrySchedule)-1], ErrRetryable))
 	}()
+}
+
+func (s *Set) reportRetryFailure(pid uint32, err error) {
+	if s.retryFailure != nil {
+		s.retryFailure(pid, err)
+	}
 }
 
 // installRange publishes one claim under its binary's table_id.

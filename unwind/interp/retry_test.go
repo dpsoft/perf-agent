@@ -30,7 +30,7 @@ func (f *fakeModule) Spec() (*ebpf.CollectionSpec, error) {
 	return nil, errors.New("unused")
 }
 
-func (f *fakeModule) Enroll(uint32) (Range, bool, error) {
+func (f *fakeModule) Enroll(uint32, Fence) (Range, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++

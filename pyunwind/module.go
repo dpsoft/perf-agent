@@ -114,7 +114,8 @@ func (m *module) Bind(coll *ebpf.Collection) error {
 // ok true with a zero Range means "recognised, and refused": the caller must
 // install no claim, because a claim with no py_procs record behind it costs a
 // dispatch per sample to be told nothing.
-func (m *module) Enroll(pid uint32) (interp.Range, bool, error) {
+func (m *module) Enroll(pid uint32, fence interp.Fence) (interp.Range, bool, error) {
+	_ = fence // threaded through to the py_procs write and the resolver install separately
 	if m.maps == nil || m.maps.PyProcs == nil {
 		return interp.Range{}, false, fmt.Errorf("pyunwind: module not bound")
 	}

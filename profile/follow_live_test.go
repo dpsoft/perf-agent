@@ -77,7 +77,10 @@ func TestFPFollowSamplesCarryUserStacks(t *testing.T) {
 	if labelled == 0 {
 		t.Fatalf("no sample labelled pid=%s among %d samples", want, len(p.Sample))
 	}
-	if withUser != labelled {
+	// A tick that lands inside the child's execve, before the new image has
+	// a user stack, has no user location; the spin loop itself runs in user
+	// mode. So all but a sliver of the followed samples must have one.
+	if missing := labelled - withUser; missing > max(1, labelled/50) {
 		t.Fatalf("%d of %d followed samples have a user location", withUser, labelled)
 	}
 }

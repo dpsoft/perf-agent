@@ -143,11 +143,31 @@ func trackRoot(t *testing.T, root int) (*kernelTree, BootstrapResult) {
 	return kt, res
 }
 
-func followed(t *testing.T, kt *kernelTree, pid int) (proctreeFollowedVal, bool) {
+// member is one followed generation as the tests read it: the key's start
+// time with the value's fields.
+type member struct {
+	StartNs     uint64
+	CreatorTgid uint32
+	ExecRev     uint32
+}
+
+// followed finds pid's generation by scanning the map. Tests know PIDs, not
+// start times; production code looks up an exact Gen. Two generations of one
+// TGID at once fail the test, since none of these workloads recycles PIDs.
+func followed(t *testing.T, kt *kernelTree, pid int) (member, bool) {
 	t.Helper()
-	v, ok, err := kt.lookup(uint32(pid))
+	snap, err := kt.snapshot()
 	require.NoError(t, err)
-	return v, ok
+	var m member
+	found := 0
+	for g, v := range snap {
+		if g.TGID == uint32(pid) {
+			m = member{StartNs: g.StartNS, CreatorTgid: v.CreatorTgid, ExecRev: v.ExecRev}
+			found++
+		}
+	}
+	require.LessOrEqual(t, found, 1, "pid %d has %d generations in followed", pid, found)
+	return m, found == 1
 }
 
 func mustStats(t *testing.T, kt *kernelTree) kernelStats {
@@ -425,13 +445,16 @@ func TestBootstrapWithExitAndReparentDuringScan(t *testing.T) {
 
 	snap, err := kt.snapshot()
 	require.NoError(t, err)
-	for tgid, v := range snap {
+	tgids := map[uint32]bool{}
+	for g := range snap {
+		tgid := g.TGID
 		require.False(t, gone(int(tgid)), "followed tgid %d is dead", tgid)
-		require.EqualValues(t, procStartTicks(t, int(tgid)), v.StartNs*clkTck/1_000_000_000, "tgid %d is the same lifetime", tgid)
+		require.EqualValues(t, procStartTicks(t, int(tgid)), g.StartNS*clkTck/1_000_000_000, "tgid %d is the same lifetime", tgid)
+		tgids[tgid] = true
 	}
-	_, ok := snap[uint32(root)]
+	ok := tgids[uint32(root)]
 	require.True(t, ok)
-	_, ok = snap[uint32(orphan)]
+	ok = tgids[uint32(orphan)]
 	require.False(t, ok, "documented limit: reparented before the scan")
 	p.step()
 }

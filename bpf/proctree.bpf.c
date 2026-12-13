@@ -25,7 +25,6 @@
 #include <bpf/bpf_core_read.h>
 
 #include "followed.h"
-#include "eexist.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -39,21 +38,17 @@ enum {
     EV_EXEC = 2,
     EV_EXIT = 3,
     EV_OVERFLOW = 4,
-    EV_REPLACED = 5,
 };
 
 enum {
     STAT_FORK_ADDED,
     STAT_OVERFLOW_ATTEMPTS,
     STAT_EEXIST_SAME,
-    STAT_INVARIANT_REPLACED,
     STAT_EXEC_BUMPED,
     STAT_EXIT_DELETED,
     STAT_BOOT_INSERTED,
     STAT_BOOT_RECHECK_DELETED,
     STAT_RING_LOST,
-    STAT_EEXIST_VANISHED,
-    STAT_EEXIST_KEPT_NEWER,
     STAT_MAX,
 };
 
@@ -103,6 +98,7 @@ const volatile __u32 root_tgid = 0;
 const struct proctree_event *unused_proctree_event __attribute__((unused));
 const struct root_gen_val *unused_root_gen_val __attribute__((unused));
 const struct followed_val *unused_followed_val __attribute__((unused));
+const struct followed_key *unused_followed_key __attribute__((unused));
 
 static __always_inline void stat(__u32 idx)
 {
@@ -137,49 +133,8 @@ static __always_inline void overflow(struct task_struct *task, __u32 creator)
     emit(EV_OVERFLOW, task, BPF_CORE_READ(task, start_boottime), creator, 0);
 }
 
-// What insert_followed did. ADDED and REPLACED wrote the entry, so a caller
-// that cannot rule out a concurrent exit owns the live recheck.
-enum {
-    INS_ADDED = 0,
-    INS_NONE = 1,
-    INS_REPLACED = 2,
-};
-
-// insert_followed is the one path that writes a membership entry. A TGID
-// already present goes through eexist_decide: a vanished entry is retried
-// with BPF_NOEXIST rather than blindly re-inserted, and an older lifetime
-// never replaces a newer one. Returns INS_* or a negative errno.
-static __always_inline long insert_followed(struct task_struct *task, __u32 tgid,
-                                            struct followed_val *v)
-{
-    long err = bpf_map_update_elem(&followed, &tgid, v, BPF_NOEXIST);
-    if (err != -PT_EEXIST)
-        return err; // INS_ADDED (0), or the overflow errno
-
-    struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
-    __u64 stored = cur ? cur->start_ns : 0;
-    switch (eexist_decide(cur != NULL, stored, v->start_ns)) {
-    case EEXIST_SAME:
-        stat(STAT_EEXIST_SAME);
-        return INS_NONE;
-    case EEXIST_KEEP_NEWER:
-        stat(STAT_EEXIST_KEPT_NEWER);
-        return INS_NONE;
-    case EEXIST_REPLACE:
-        if (bpf_map_update_elem(&followed, &tgid, v, BPF_ANY))
-            return INS_NONE;
-        stat(STAT_INVARIANT_REPLACED);
-        emit(EV_REPLACED, task, v->start_ns, v->creator_tgid, v->exec_rev);
-        return INS_REPLACED;
-    default: // EEXIST_VANISHED
-        stat(STAT_EEXIST_VANISHED);
-        err = bpf_map_update_elem(&followed, &tgid, v, BPF_NOEXIST);
-        if (err == -PT_EEXIST)
-            return INS_NONE; // another writer won; its own path decides
-        return err;
-    }
-}
-
+// An insert that finds its exact key present is the same lifetime: bootstrap
+// raced fork, or a repeated pass. It keeps the stored exec_rev and counts.
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(handle_fork, struct task_struct *parent, struct task_struct *child)
 {
@@ -188,26 +143,29 @@ int BPF_PROG(handle_fork, struct task_struct *parent, struct task_struct *child)
     if (pid != tgid)
         return 0; // CLONE_THREAD: a thread, not a new process
 
-    // Creator lineage: whoever called fork/clone, which differs from
-    // real_parent only under CLONE_PARENT.
-    __u32 creator = bpf_get_current_pid_tgid() >> 32;
-    if (!followed_has(creator))
+    // Creator lineage: the tracepoint's parent is current, the task that
+    // called fork/clone, which differs from real_parent only under
+    // CLONE_PARENT. Its exact generation must be a member.
+    if (!followed_has_task(parent))
         return 0;
+    __u32 creator = BPF_CORE_READ(parent, tgid);
 
-    struct followed_val v = {
-        .start_ns = BPF_CORE_READ(child, start_boottime),
-        .creator_tgid = creator,
-    };
+    struct followed_key k = followed_key_of(child);
+    struct followed_val v = { .creator_tgid = creator };
     // The tracepoint fires before wake_up_new_task, so the child cannot have
     // exited yet and no live recheck is needed here.
-    long err = insert_followed(child, tgid, &v);
+    long err = bpf_map_update_elem(&followed, &k, &v, BPF_NOEXIST);
     if (err == -PT_E2BIG || err == -PT_ENOMEM) {
         overflow(child, creator);
         return 0;
     }
-    if (err == INS_ADDED) {
+    if (err == -PT_EEXIST) {
+        stat(STAT_EEXIST_SAME);
+        return 0;
+    }
+    if (err == 0) {
         stat(STAT_FORK_ADDED);
-        emit(EV_FORK, child, v.start_ns, creator, 0);
+        emit(EV_FORK, child, k.start_ns, creator, 0);
     }
     return 0;
 }
@@ -215,9 +173,9 @@ int BPF_PROG(handle_fork, struct task_struct *parent, struct task_struct *child)
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(handle_exec, struct task_struct *p)
 {
-    __u32 tgid = BPF_CORE_READ(p, tgid);
-    struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
-    if (!cur || cur->start_ns != BPF_CORE_READ(p, group_leader, start_boottime))
+    struct followed_key k = followed_key_of(p);
+    struct followed_val *cur = bpf_map_lookup_elem(&followed, &k);
+    if (!cur)
         return 0;
     // The XADD result cannot be used at the default -mcpu, so the revision is
     // read back. Two execs of one thread group cannot interleave here
@@ -226,7 +184,7 @@ int BPF_PROG(handle_exec, struct task_struct *p)
     __sync_fetch_and_add(&cur->exec_rev, 1);
     __u32 rev = cur->exec_rev;
     stat(STAT_EXEC_BUMPED);
-    emit(EV_EXEC, p, cur->start_ns, cur->creator_tgid, rev);
+    emit(EV_EXEC, p, k.start_ns, cur->creator_tgid, rev);
     return 0;
 }
 
@@ -240,21 +198,18 @@ int BPF_PROG(handle_exit, struct task_struct *p)
     // the leader.
     if (BPF_CORE_READ(p, signal, live.counter) != 0)
         return 0;
-    __u32 tgid = BPF_CORE_READ(p, tgid);
-    struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
+    struct followed_key k = followed_key_of(p);
+    struct followed_val *cur = bpf_map_lookup_elem(&followed, &k);
     if (!cur)
-        return 0;
-    __u64 start_ns = BPF_CORE_READ(p, group_leader, start_boottime);
-    if (cur->start_ns != start_ns)
         return 0;
     __u32 creator = cur->creator_tgid;
     __u32 rev = cur->exec_rev;
     // Every thread exiting after the last decrement reads live == 0, so
     // several can get here; only the one whose delete succeeds reports.
-    if (bpf_map_delete_elem(&followed, &tgid))
+    if (bpf_map_delete_elem(&followed, &k))
         return 0;
     stat(STAT_EXIT_DELETED);
-    emit(EV_EXIT, p, start_ns, creator, rev);
+    emit(EV_EXIT, p, k.start_ns, creator, rev);
     return 0;
 }
 
@@ -276,44 +231,45 @@ int bootstrap_task(struct bpf_iter__task *ctx)
     if (!rg)
         return 0;
 
-    struct followed_val g = {
-        .start_ns = BPF_CORE_READ(task, start_boottime),
-    };
+    struct followed_key k = followed_key_of(task);
+    struct followed_val v = {};
     if (tgid == root_tgid) {
         // The root rule fires in the first pass only. A later occupant of
         // the root's number is never adopted by it.
         if (rg->state != ROOT_UNSEEDED)
             return 0;
     } else {
-        __u32 parent = BPF_CORE_READ(task, real_parent, tgid);
-        if (!followed_has(parent))
+        struct task_struct *parent = BPF_CORE_READ(task, real_parent);
+        if (!followed_has_task(parent))
             return 0;
-        g.creator_tgid = parent;
+        v.creator_tgid = BPF_CORE_READ(parent, tgid);
     }
 
-    long err = insert_followed(task, tgid, &g);
+    long err = bpf_map_update_elem(&followed, &k, &v, BPF_NOEXIST);
     if (err == -PT_E2BIG || err == -PT_ENOMEM) {
-        overflow(task, g.creator_tgid);
+        overflow(task, v.creator_tgid);
         return 0;
     }
-    if (err != INS_ADDED && err != INS_REPLACED)
+    if (err == -PT_EEXIST) {
+        stat(STAT_EEXIST_SAME);
         return 0;
-    if (err == INS_ADDED)
-        stat(STAT_BOOT_INSERTED);
+    }
+    if (err)
+        return 0;
+    stat(STAT_BOOT_INSERTED);
 
-    // do_exit decrements live before sched_process_exit runs: either this
-    // read sees 0, or handle_exit runs after our insert and deletes the
-    // entry. Both orders leave no stale entry.
+    // The iterator may hold a task that has already exited. do_exit
+    // decrements live before sched_process_exit runs: either this read sees
+    // 0 and the insert is undone here, or handle_exit runs after the insert
+    // and deletes it. The delete names this exact generation, so a later
+    // lifetime of the same TGID is a different key and cannot be touched.
     if (BPF_CORE_READ(task, signal, live.counter) == 0) {
-        struct followed_val *cur = bpf_map_lookup_elem(&followed, &tgid);
-        if (cur && cur->start_ns == g.start_ns) {
-            if (bpf_map_delete_elem(&followed, &tgid) == 0)
-                stat(STAT_BOOT_RECHECK_DELETED);
-        }
+        if (bpf_map_delete_elem(&followed, &k) == 0)
+            stat(STAT_BOOT_RECHECK_DELETED);
         return 0;
     }
     if (tgid == root_tgid) {
-        rg->start_ns = g.start_ns;
+        rg->start_ns = k.start_ns;
         rg->tgid = root_tgid;
         rg->state = ROOT_SEEDED;
     }

@@ -175,7 +175,7 @@ int BPF_PROG(handle_wakeup, struct task_struct *p)
     u32 tgid = BPF_CORE_READ(p, tgid);
     
     // Check if we should track this process
-    if (follow_mode ? !followed_has(tgid)
+    if (follow_mode ? !followed_has_task(p)
                     : (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid)))
         return 0;
     
@@ -200,7 +200,7 @@ int BPF_PROG(handle_wakeup_new, struct task_struct *p)
     u32 tgid = BPF_CORE_READ(p, tgid);
     
     // Check if we should track this process
-    if (follow_mode ? !followed_has(tgid)
+    if (follow_mode ? !followed_has_task(p)
                     : (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid)))
         return 0;
     
@@ -268,7 +268,7 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
         bool should_track = true;
         
         if (follow_mode) {
-            should_track = followed_has(tgid);
+            should_track = followed_has_task(prev);
         } else if (system_wide) {
             u32 flags = BPF_CORE_READ(prev, flags);
             if (flags & PF_KTHREAD) {

@@ -94,7 +94,7 @@ static int handle_sched_switch(void *ctx, bool preempt,
     // Handle prev task going off-CPU
     if (prev_pid != 0) {
         // In system-wide mode, track all processes; otherwise check PID filter
-        bool should_track = follow_mode ? followed_has(prev_tgid)
+        bool should_track = follow_mode ? followed_has_task(prev)
                                          : (system_wide || bpf_map_lookup_elem(&pid_filter, &prev_tgid));
         if (should_track) {
             // Skip kernel threads
@@ -126,7 +126,7 @@ static int handle_sched_switch(void *ctx, bool preempt,
     // Handle next task returning to CPU
     if (next_pid != 0) {
         // In system-wide mode, track all processes; otherwise check PID filter
-        bool should_track = follow_mode ? followed_has(next_tgid)
+        bool should_track = follow_mode ? followed_has_task(next)
                                          : (system_wide || bpf_map_lookup_elem(&pid_filter, &next_tgid));
         if (should_track) {
             struct start_key sk = {

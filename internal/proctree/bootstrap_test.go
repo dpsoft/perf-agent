@@ -26,7 +26,7 @@ type fakeRunner struct {
 	inserted uint64
 	root     *Gen // seeded by the first successful pass when non-nil
 	seeded   bool
-	final    *proctreeFollowedVal // what lookup(root) returns at the end
+	final    *Gen // the generation lookup finds at the end, if any
 }
 
 func (f *fakeRunner) runPass() error {
@@ -61,18 +61,15 @@ func (f *fakeRunner) rootGen() (Gen, bool, error) {
 	return *f.root, true, nil
 }
 
-func (f *fakeRunner) lookup(uint32) (proctreeFollowedVal, bool, error) {
-	if f.final == nil {
-		return proctreeFollowedVal{}, false, nil
-	}
-	return *f.final, true, nil
+func (f *fakeRunner) lookup(g Gen) (proctreeFollowedVal, bool, error) {
+	return proctreeFollowedVal{}, f.final != nil && *f.final == g, nil
 }
 
 func seededRunner(script ...fakePass) *fakeRunner {
 	return &fakeRunner{
 		script: script,
 		root:   &Gen{TGID: 42, StartNS: 100},
-		final:  &proctreeFollowedVal{StartNs: 100},
+		final:  &Gen{TGID: 42, StartNS: 100},
 	}
 }
 
@@ -135,7 +132,7 @@ func TestBootstrapFailsWhenTheRootIsGoneAtTheEnd(t *testing.T) {
 
 func TestBootstrapNeverAdoptsANewOccupantOfTheRootPID(t *testing.T) {
 	f := seededRunner(fakePass{inserts: 0})
-	f.final = &proctreeFollowedVal{StartNs: 200}
+	f.final = &Gen{TGID: 42, StartNS: 200}
 	_, err := bootstrap(f, 42)
 	require.ErrorIs(t, err, ErrRootNotFound)
 }
@@ -176,12 +173,10 @@ func TestBootstrapFindsExistingDescendants(t *testing.T) {
 	require.Equal(t, self, res.Root.TGID)
 
 	for _, pid := range []uint32{self, uint32(a.Process.Pid), uint32(bPID)} {
-		_, found, err := kt.lookup(pid)
-		require.NoError(t, err)
+		_, found := followed(t, kt, int(pid))
 		require.True(t, found, "pid %d is followed", pid)
 	}
-	v, _, err := kt.lookup(uint32(bPID))
-	require.NoError(t, err)
+	v, _ := followed(t, kt, bPID)
 	require.Equal(t, uint32(a.Process.Pid), v.CreatorTgid)
 }
 
@@ -206,7 +201,7 @@ func TestBootstrapFailsWhenARootSeededByAFailedPassExits(t *testing.T) {
 	require.ErrorIs(t, err, ErrRootNotFound)
 
 	f = seededRunner(fakePass{err: errors.New("boom"), seeds: true}, fakePass{inserts: 0})
-	f.final = &proctreeFollowedVal{StartNs: 200}
+	f.final = &Gen{TGID: 42, StartNS: 200}
 	_, err = bootstrap(f, 42)
 	require.ErrorIs(t, err, ErrRootNotFound, "a later occupant of the root's number is not adopted")
 }

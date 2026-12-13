@@ -132,7 +132,7 @@ static __always_inline void handle_switch_out(void *ctx, struct task_struct *pre
 
     // PID filter (skipped in system-wide mode).
     if (follow_mode) {
-        if (!followed_has(tgid)) return;
+        if (!followed_has_task(prev)) return;
     } else if (!system_wide) {
         if (!bpf_map_lookup_elem(&pids, &tgid)) return;
     }

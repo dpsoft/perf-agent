@@ -32,9 +32,15 @@ type gpuusdtCfiMissRatelimitKey struct {
 	TableId uint64
 }
 
+type gpuusdtFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type gpuusdtFollowedVal struct {
 	_           structs.HostLayout
-	StartNs     uint64
 	CreatorTgid uint32
 	ExecRev     uint32
 }

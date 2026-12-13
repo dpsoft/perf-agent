@@ -29,7 +29,7 @@ type passRunner interface {
 	runPass() error
 	stats() (kernelStats, error)
 	rootGen() (Gen, bool, error)
-	lookup(tgid uint32) (proctreeFollowedVal, bool, error)
+	lookup(g Gen) (proctreeFollowedVal, bool, error)
 }
 
 // bootstrap runs task-iterator passes until one succeeds with no insert, or
@@ -77,11 +77,11 @@ func bootstrap(k passRunner, root uint32) (BootstrapResult, error) {
 		// iterator's error is the diagnosis, not ErrRootNotFound.
 		return res, fmt.Errorf("bootstrap pid %d: all %d passes failed: %w", root, res.Passes, lastErr)
 	}
-	v, ok, err := k.lookup(root)
+	_, ok, err := k.lookup(res.Root)
 	if err != nil {
 		return res, err
 	}
-	if !ok || v.StartNs != res.Root.StartNS {
+	if !ok {
 		return res, fmt.Errorf("resolve target pid: %d exited during bootstrap: %w", root, ErrRootNotFound)
 	}
 	return res, nil

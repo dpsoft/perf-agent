@@ -13,9 +13,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type proctreeFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type proctreeFollowedVal struct {
 	_           structs.HostLayout
-	StartNs     uint64
 	CreatorTgid uint32
 	ExecRev     uint32
 }
@@ -50,6 +56,7 @@ const (
 	proctreeProgHandleExit         = "handle_exit"
 	proctreeProgHandleFork         = "handle_fork"
 	proctreeVarRootTgid            = "root_tgid"
+	proctreeVarUnusedFollowedKey   = "unused_followed_key"
 	proctreeVarUnusedFollowedVal   = "unused_followed_val"
 	proctreeVarUnusedProctreeEvent = "unused_proctree_event"
 	proctreeVarUnusedRootGenVal    = "unused_root_gen_val"
@@ -118,6 +125,7 @@ type proctreeMapSpecs struct {
 // It can be passed ebpf.CollectionSpec.Assign.
 type proctreeVariableSpecs struct {
 	RootTgid            *ebpf.VariableSpec `ebpf:"root_tgid"`
+	UnusedFollowedKey   *ebpf.VariableSpec `ebpf:"unused_followed_key"`
 	UnusedFollowedVal   *ebpf.VariableSpec `ebpf:"unused_followed_val"`
 	UnusedProctreeEvent *ebpf.VariableSpec `ebpf:"unused_proctree_event"`
 	UnusedRootGenVal    *ebpf.VariableSpec `ebpf:"unused_root_gen_val"`
@@ -163,6 +171,7 @@ func (m *proctreeMaps) Close() error {
 // It can be passed to loadProctreeObjects or ebpf.CollectionSpec.LoadAndAssign.
 type proctreeVariables struct {
 	RootTgid            *ebpf.Variable `ebpf:"root_tgid"`
+	UnusedFollowedKey   *ebpf.Variable `ebpf:"unused_followed_key"`
 	UnusedFollowedVal   *ebpf.Variable `ebpf:"unused_followed_val"`
 	UnusedProctreeEvent *ebpf.Variable `ebpf:"unused_proctree_event"`
 	UnusedRootGenVal    *ebpf.Variable `ebpf:"unused_root_gen_val"`

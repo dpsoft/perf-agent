@@ -92,7 +92,7 @@ int profile(struct bpf_perf_event_data *ctx) {
     // In targeted mode, check if config exists for this pid
     struct pid_config *config = NULL;
     if (follow_mode) {
-        if (!followed_has(tgid))
+        if (!followed_has_task(task))
             return 0;
     } else if (!system_wide) {
         config = bpf_map_lookup_elem(&pids, &tgid);

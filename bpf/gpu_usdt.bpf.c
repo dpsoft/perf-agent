@@ -689,8 +689,9 @@ SEC("uprobe.multi")
 int gpu_usdt_batch(struct pt_regs *ctx)
 {
     if (follow_mode) {
-        __u32 ftgid = bpf_get_current_pid_tgid() >> 32;
-        if (!followed_has(ftgid)) {
+        // Membership is the CUDA host process running the shim: current's
+        // exact generation, checked before any argument read.
+        if (!followed_has_task((struct task_struct *)bpf_get_current_task())) {
             __u32 nf = 0;
             __u64 *c = bpf_map_lookup_elem(&gpu_not_followed, &nf);
             if (c)

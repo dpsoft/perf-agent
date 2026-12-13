@@ -32,9 +32,15 @@ type perf_dwarfCfiMissRatelimitKey struct {
 	TableId uint64
 }
 
+type perf_dwarfFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type perf_dwarfFollowedVal struct {
 	_           structs.HostLayout
-	StartNs     uint64
 	CreatorTgid uint32
 	ExecRev     uint32
 }

@@ -13,9 +13,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type perfFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type perfFollowedVal struct {
 	_           structs.HostLayout
-	StartNs     uint64
 	CreatorTgid uint32
 	ExecRev     uint32
 }

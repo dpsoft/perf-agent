@@ -13,9 +13,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type cpuFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
 type cpuFollowedVal struct {
 	_           structs.HostLayout
-	StartNs     uint64
 	CreatorTgid uint32
 	ExecRev     uint32
 }

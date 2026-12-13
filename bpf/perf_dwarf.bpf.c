@@ -118,7 +118,7 @@ int perf_dwarf(struct bpf_perf_event_data *ctx) {
 
     // Per-PID filter. In system-wide mode every non-kernel task passes.
     if (follow_mode) {
-        if (!followed_has(tgid)) return 0;
+        if (!followed_has_task(task)) return 0;
     } else if (!system_wide) {
         if (!bpf_map_lookup_elem(&pids, &tgid)) return 0;
     }

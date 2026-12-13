@@ -18,13 +18,12 @@ type Gen struct {
 
 // kernelStats mirrors proctree_stats, summed over CPUs.
 type kernelStats struct {
-	ForkAdded, OverflowAttempts, EExistSame, InvariantReplaced, ExecBumped,
-	ExitDeleted, BootInserted, BootRecheckDeleted, RingLost,
-	EExistVanished, EExistKeptNewer uint64
+	ForkAdded, OverflowAttempts, EExistSame, ExecBumped,
+	ExitDeleted, BootInserted, BootRecheckDeleted, RingLost uint64
 }
 
 // statCount is STAT_MAX in proctree.bpf.c.
-const statCount = 11
+const statCount = 8
 
 const rootSeeded = 1
 
@@ -111,9 +110,8 @@ func (kt *kernelTree) stats() (kernelStats, error) {
 	}
 	return kernelStats{
 		ForkAdded: sums[0], OverflowAttempts: sums[1], EExistSame: sums[2],
-		InvariantReplaced: sums[3], ExecBumped: sums[4], ExitDeleted: sums[5],
-		BootInserted: sums[6], BootRecheckDeleted: sums[7], RingLost: sums[8],
-		EExistVanished: sums[9], EExistKeptNewer: sums[10],
+		ExecBumped: sums[3], ExitDeleted: sums[4], BootInserted: sums[5],
+		BootRecheckDeleted: sums[6], RingLost: sums[7],
 	}, nil
 }
 
@@ -129,27 +127,35 @@ func (kt *kernelTree) rootGen() (Gen, bool, error) {
 	return Gen{TGID: v.Tgid, StartNS: v.StartNs}, true, nil
 }
 
-func (kt *kernelTree) lookup(tgid uint32) (proctreeFollowedVal, bool, error) {
+// keyOf is the map key of one generation; pad stays zero.
+func keyOf(g Gen) proctreeFollowedKey {
+	return proctreeFollowedKey{Tgid: g.TGID, StartNs: g.StartNS}
+}
+
+// lookup reports whether the exact generation g is a member. Another
+// lifetime of the same TGID is a different key and never answers for g.
+func (kt *kernelTree) lookup(g Gen) (proctreeFollowedVal, bool, error) {
 	var v proctreeFollowedVal
-	err := kt.objs.Followed.Lookup(tgid, &v)
+	err := kt.objs.Followed.Lookup(keyOf(g), &v)
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return v, false, nil
 	}
 	if err != nil {
-		return v, false, fmt.Errorf("lookup followed %d: %w", tgid, err)
+		return v, false, fmt.Errorf("lookup followed %d@%d: %w", g.TGID, g.StartNS, err)
 	}
 	return v, true, nil
 }
 
-// snapshot copies the whole map. An iteration error makes the snapshot an
-// error: a partial view must never be read as "everything absent is gone".
-func (kt *kernelTree) snapshot() (map[uint32]proctreeFollowedVal, error) {
-	out := make(map[uint32]proctreeFollowedVal)
-	var k uint32
+// snapshot copies the whole map, every generation kept apart. An iteration
+// error makes the snapshot an error: a partial view must never be read as
+// "everything absent is gone".
+func (kt *kernelTree) snapshot() (map[Gen]proctreeFollowedVal, error) {
+	out := make(map[Gen]proctreeFollowedVal)
+	var k proctreeFollowedKey
 	var v proctreeFollowedVal
 	it := kt.objs.Followed.Iterate()
 	for it.Next(&k, &v) {
-		out[k] = v
+		out[Gen{TGID: k.Tgid, StartNS: k.StartNs}] = v
 	}
 	if err := it.Err(); err != nil {
 		return nil, fmt.Errorf("iterate followed: %w", err)

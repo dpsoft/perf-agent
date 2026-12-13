@@ -16,8 +16,11 @@ func TestFollowedMapSpecShape(t *testing.T) {
 	spec, err := FollowedMapSpec()
 	require.NoError(t, err)
 	require.Equal(t, ebpf.Hash, spec.Type)
-	require.EqualValues(t, 4, spec.KeySize)
-	require.EqualValues(t, 16, spec.ValueSize)
+	// Key {tgid, pad, start_ns}: one generation per entry, so a delete or
+	// update can only ever reach the lifetime it names.
+	require.EqualValues(t, 16, spec.KeySize)
+	// Value {creator_tgid, exec_rev}.
+	require.EqualValues(t, 8, spec.ValueSize)
 	require.EqualValues(t, 1024, spec.MaxEntries)
 }
 
@@ -64,15 +67,14 @@ func TestForkInsertsChildBeforeItRuns(t *testing.T) {
 	require.NoError(t, cmd.Start())
 	child := uint32(cmd.Process.Pid)
 
-	v, found, err := kt.lookup(child)
-	require.NoError(t, err)
+	v, found := followed(t, kt, int(child))
 	require.True(t, found, "the child is a member from fork")
 	require.Equal(t, self, v.CreatorTgid)
 	// Start returns once exec closes the CLOEXEC status pipe, which happens
 	// before the sched_process_exec tracepoint, so the bump can trail it.
 	require.Eventually(t, func() bool {
-		v, _, err = kt.lookup(child)
-		return err == nil && v.ExecRev == 1
+		v, _ = followed(t, kt, int(child))
+		return v.ExecRev == 1
 	}, 5*time.Second, 10*time.Millisecond, "fork inserted 0, the exec bumped it")
 
 	// Multiply before dividing: start_ns is about 1e15 here, so the product
@@ -82,10 +84,44 @@ func TestForkInsertsChildBeforeItRuns(t *testing.T) {
 	require.InDelta(t, float64(want), float64(got), 1)
 
 	require.NoError(t, cmd.Wait())
-	_, found, err = kt.lookup(child)
-	require.NoError(t, err)
+	_, found = followed(t, kt, int(child))
 	require.False(t, found, "group death removes the entry")
 	st, err := kt.stats()
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, st.ExitDeleted, uint64(1))
+}
+
+// Two lifetimes of one TGID are two keys: the exit of the live generation
+// deletes its own entry and never another lifetime's. A planted entry for an
+// earlier generation of the same TGID stands in for the stale entry a
+// bootstrap pass can hold briefly; it survives the live generation's exit.
+func TestExitDeletesOnlyItsOwnGeneration(t *testing.T) {
+	requireTrackerCaps(t)
+	self := uint32(os.Getpid())
+	kt, err := loadKernelTree(self)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = kt.close() })
+	require.NoError(t, kt.attachLifecycle())
+	_, err = bootstrap(kt, self)
+	require.NoError(t, err)
+
+	cmd := exec.Command("/bin/sleep", "30")
+	require.NoError(t, cmd.Start())
+	child := cmd.Process.Pid
+	live, ok := followed(t, kt, child)
+	require.True(t, ok)
+
+	stale := Gen{TGID: uint32(child), StartNS: live.StartNs - 1}
+	require.NoError(t, kt.objs.Followed.Put(keyOf(stale), proctreeFollowedVal{}))
+	t.Cleanup(func() { _ = kt.objs.Followed.Delete(keyOf(stale)) })
+
+	require.NoError(t, cmd.Process.Kill())
+	_ = cmd.Wait()
+	require.Eventually(t, func() bool {
+		_, ok, err := kt.lookup(Gen{TGID: uint32(child), StartNS: live.StartNs})
+		return err == nil && !ok
+	}, 5*time.Second, 10*time.Millisecond, "the live generation's exit deletes its entry")
+	_, ok, err = kt.lookup(stale)
+	require.NoError(t, err)
+	require.True(t, ok, "another lifetime of the same TGID is untouched")
 }

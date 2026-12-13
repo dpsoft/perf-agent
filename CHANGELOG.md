@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the host PID namespace, and reports at the end of the run which processes
   were followed and what was missed. Linux 6.2 or newer; validated on 6.6
   and 7.3.
+- `cmd/flamegraph` reads profiles through a profile model: `-facts NODE` prints
+  one node's path facts as JSON, `-list-nodes N` lists the widest nodes, and
+  `-diff BASE` writes a comparison page and its JSON. `-execlog` and
+  `-execlog-base` name the executions sidecars; none is ever found implicitly.
+  The diff JSON format is unstable: it is a nested tree that a later release
+  flattens into a node list with parent IDs.
 
 ## [1.5.3] - 2026-11-15
 

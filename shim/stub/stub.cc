@@ -1,6 +1,7 @@
 // A GPU-free producer. Emits the same records a vendor adapter would, so the
 // consumer and the whole pipeline can be exercised on a machine with no GPU
 // (spec §14, Phase 3 gate).
+#include "activation.h"
 #include "batch.h"
 #include "clock.h"
 #include "cubin.h"
@@ -202,6 +203,31 @@ static unsigned stub_capture_modules(perfagent::CubinQueue &q) {
 // whatever process it's injected into.
 extern "C" __attribute__((visibility("default"))) void
 perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period) {
+    // The same activation gate as the CUPTI adapter, at the same point: before
+    // any producer state exists. A dormant stub emits nothing and holds for
+    // the time its launches would have taken, so a test can tell "dormant"
+    // from "exited" by the process still being there.
+    bool activation_unrecognised = false;
+    const char *activation_env = getenv("PERFAGENT_GPU_ACTIVATION");
+    const perfagent::ActivationMode activation =
+        perfagent::activation_mode(activation_env, &activation_unrecognised);
+    const bool grant_mode = activation == perfagent::kActivationGrant;
+    perfagent::Deadline socket_deadline{0};
+    if (grant_mode) {
+        socket_deadline = perfagent::Deadline::in(perfagent::enroll_timeout_ms(2000));
+        const perfagent::GrantResult g = perfagent::grant_with_consumer(socket_deadline);
+        if (activation_unrecognised) {
+            fprintf(stderr, "stub: activation_unrecognised=%s\n", activation_env);
+        }
+        fprintf(stderr, "stub: activation=grant grant=%s\n", perfagent::grant_result_name(g));
+        if (g != perfagent::kGrantGranted) {
+            usleep((useconds_t)launches * period_us);
+            return;
+        }
+    } else {
+        fprintf(stderr, "stub: activation=always grant=n/a\n");
+    }
+
     // The tier, read FIRST and from the same parser the CUPTI adapter uses
     // (core/pctier.h), because everything PC-sampling below is gated on it and
     // "off means off" is a claim about this producer as much as about that
@@ -249,7 +275,8 @@ perfagent_stub_run(unsigned launches, unsigned period_us, unsigned sample_period
     if (!perfagent::cubin_self_name(cubin_name, sizeof(cubin_name)))
         snprintf(cubin_name, sizeof(cubin_name), "<no-address>");
     perfagent::EnrollResult enrolled =
-        perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
+        grant_mode ? perfagent::enroll_with_consumer_until(socket_deadline)
+                   : perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
 
     perfagent::Batch<gpu_launch_v1, 32> lb(gpu_launch_v1_emit, gpu_launch_v1_enabled);
     perfagent::Batch<gpu_exec_v1, 32> eb(gpu_exec_v1_emit, gpu_exec_v1_enabled);

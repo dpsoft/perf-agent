@@ -67,7 +67,7 @@ CUDA_ARCH ?= sm_86
 CORE_SRC := core/activation.cc core/batch.cc core/clock.cc core/cubin.cc core/cubinqueue.cc core/drain.cc core/enroll.cc core/sampler.cc
 CORE_OBJ := $(CORE_SRC:.cc=.o)
 
-.PHONY: all test test-tsan check-cubin-defer check-cupti-guard nvidia nvidia-workload nvidia-concurrent clean
+.PHONY: all test test-tsan check-cubin-defer check-cupti-guard check-grant-dormant nvidia nvidia-workload nvidia-concurrent clean
 all: libperfagent-gpu-core.a
 
 libperfagent-gpu-core.a: $(CORE_OBJ)
@@ -214,6 +214,18 @@ libperfagent-gpu-fpless.so: stub/fpless_bridge.cc stub/stub.cc $(CORE_SRC)
 		-c stub/stub.cc -o stub/so_fpless_stub.o
 	$(CXX) $(CXXFLAGS) -g -pthread -fno-omit-frame-pointer -shared -o $@ \
 		stub/so_fpless_bridge.o stub/so_fpless_stub.o $(CORE_SRC)
+
+# Grant-mode dormancy on the real CUPTI adapter, without a GPU: a worker the
+# agent did not grant returns from InitializeInjection before CUPTI loads, so
+# libcupti is never mapped. Needs only the CUDA headers, like the adapter.
+perfagent-gpu-grant-host: stub/grant_host.cc
+	$(CXX) $(CXXFLAGS) -o $@ stub/grant_host.cc -ldl
+
+check-grant-dormant: libperfagent-gpu-nvidia.so perfagent-gpu-grant-host
+	PERFAGENT_GPU_ACTIVATION=grant ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=none --expect=no-listener
+	PERFAGENT_GPU_ACTIVATION=grant ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=D --expect=denied
+	PERFAGENT_GPU_ACTIVATION=grant PERFAGENT_GPU_ENROLL_TIMEOUT_MS=300 ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=silent --expect=timeout
+	env -u PERFAGENT_GPU_ACTIVATION ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=none --expect=n/a
 
 perfagent-gpu-dlopen-host: stub/dlopen_host.cc
 	$(CXX) $(CXXFLAGS) -g -fno-omit-frame-pointer -fasynchronous-unwind-tables \

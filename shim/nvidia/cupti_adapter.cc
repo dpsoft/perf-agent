@@ -9,6 +9,7 @@
 // Batch, Sampler, KernelNameTable, ClockFit, Drainer -- to synthetic events.
 // If this file emits what the stub emits, the consumer, the BPF program, the
 // stack capture and the projection all work unchanged.
+#include "activation.h"
 #include "batch.h"
 #include "burst.h"
 #include "clock.h"
@@ -2560,6 +2561,37 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
 
     open_log();
 
+    // Grant mode asks the agent for permission BEFORE CUPTI is loaded, because
+    // a worker can only be dormant at no cost if it never loads CUPTI at all:
+    // neither a late wake nor a sleep through cuptiFinalize gives the memory
+    // back. Only 'G' continues; every other outcome returns here, dormant for
+    // life. Always mode (the default) runs none of this. See core/activation.h.
+    //
+    // In grant mode the grant wait and the enroll wait below share ONE
+    // deadline, so the application is held in its own init for at most the
+    // configured budget, never twice it.
+    bool activation_unrecognised = false;
+    const char *activation_env = getenv("PERFAGENT_GPU_ACTIVATION");
+    const perfagent::ActivationMode activation =
+        perfagent::activation_mode(activation_env, &activation_unrecognised);
+    const bool grant_mode = activation == perfagent::kActivationGrant;
+    perfagent::Deadline socket_deadline{0};
+    if (grant_mode) {
+        socket_deadline = perfagent::Deadline::in(perfagent::enroll_timeout_ms(2000));
+        const perfagent::GrantResult g = perfagent::grant_with_consumer(socket_deadline);
+        if (activation_unrecognised) {
+            logf("perfagent-cupti: activation_unrecognised=%s\n", activation_env);
+        }
+        logf("perfagent-cupti: activation=grant grant=%s\n", perfagent::grant_result_name(g));
+        if (g != perfagent::kGrantGranted) {
+            fprintf(stderr, "perfagent-cupti: grant %s; the process runs unprofiled\n",
+                    perfagent::grant_result_name(g));
+            return 1;
+        }
+    } else {
+        logf("perfagent-cupti: activation=always grant=n/a\n");
+    }
+
     // CUPTI is resolved at runtime, not linked (see cupti_dyn.h). Do it here,
     // before anything can call through the table, and DECLINE rather than
     // crash: this runs inside a process that did not ask to be profiled, and
@@ -2623,7 +2655,8 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
     if (!perfagent::cubin_self_name(cubin_name, sizeof(cubin_name)))
         snprintf(cubin_name, sizeof(cubin_name), "<no-address>");
     perfagent::EnrollResult enrolled =
-        perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
+        grant_mode ? perfagent::enroll_with_consumer_until(socket_deadline)
+                   : perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
     // The gate for OFFERING captures -- see consumer_attached(). A confirmed
     // rendezvous is a positive statement that a consumer is attached, made
     // at a moment when the probe semaphore may still read zero.

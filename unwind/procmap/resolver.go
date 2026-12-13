@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Resolver caches per-PID /proc/<pid>/maps snapshots and per-path
@@ -25,7 +26,8 @@ type Resolver struct {
 type pidEntry struct {
 	once     sync.Once
 	err      error
-	mappings []Mapping // sorted by Start; binary-searched on Lookup
+	mappings []Mapping   // sorted by Start; binary-searched on Lookup
+	done     atomic.Bool // set once populate has filled err/mappings
 }
 
 // NewResolver returns a Resolver ready for concurrent use.
@@ -152,6 +154,27 @@ func (r *Resolver) InvalidateAddr(pid uint32, addr uint64) {
 	r.Invalidate(pid)
 }
 
+// InvalidateAddrCached is InvalidateAddr for observers that must never
+// populate: it consults only an entry already filled, and never reads /proc.
+// It invalidates when there is no filled entry, or when addr falls outside
+// every cached mapping; an addr inside a cached mapping keeps the entry.
+// InvalidateAddr creates and fills the entry through Lookup, which in follow
+// mode would let an unfenced observer publish state for a PID.
+func (r *Resolver) InvalidateAddrCached(pid uint32, addr uint64) {
+	r.mu.Lock()
+	entry, ok := r.cache[pid]
+	r.mu.Unlock()
+	if ok && entry.done.Load() && entry.err == nil {
+		idx := sort.Search(len(entry.mappings), func(i int) bool {
+			return entry.mappings[i].Start > addr
+		}) - 1
+		if idx >= 0 && addr < entry.mappings[idx].Limit {
+			return
+		}
+	}
+	r.Invalidate(pid)
+}
+
 // Close releases cached state. After Close, the Resolver remains
 // usable but behaves as freshly constructed; in-flight Lookups that
 // captured a *pidEntry before the call complete normally against
@@ -197,6 +220,7 @@ func (r *Resolver) entryFor(pid uint32) *pidEntry {
 // entry.mappings==nil) so subsequent Lookups fast-fail.
 func (r *Resolver) populate(entry *pidEntry, pid uint32) {
 	defer r.bumpPopulateCount(pid)
+	defer entry.done.Store(true)
 	path := filepath.Join(r.procRoot, fmt.Sprint(pid), "maps")
 	mappings, err := parseMapsFile(path)
 	if err != nil {

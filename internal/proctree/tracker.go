@@ -80,6 +80,15 @@ type Tracker struct {
 
 	reconcileErrors uint64 // tracker goroutine only
 
+	// The dispatch gate. Every subscriber callback is admitted under gateMu
+	// and registered in inflight before it runs; Freeze closes the gate
+	// under the same lock, so once it has joined inflight no callback can
+	// start again. freezeAck bounds how long Freeze waits for the loop.
+	gateMu     sync.Mutex
+	gateClosed bool
+	inflight   sync.WaitGroup
+	freezeAck  time.Duration
+
 	eventCh  chan event
 	cmdCh    chan command
 	stop     chan struct{}
@@ -115,8 +124,9 @@ func Start(cfg Config) (*Tracker, error) {
 		view:     make(map[uint32]Member),
 		eventCh:  make(chan event, 4096),
 		cmdCh:    make(chan command),
-		stop:     make(chan struct{}),
-		loopDone: make(chan struct{}),
+		stop:      make(chan struct{}),
+		loopDone:  make(chan struct{}),
+		freezeAck: 5 * time.Second,
 	}
 	t.mirror = newMirror(time.Now, nil)
 	t.mirror.ttl = cfg.TombstoneTTL
@@ -300,10 +310,16 @@ func (t *Tracker) Run() {
 	if t.state != stateLoaded {
 		return
 	}
-	t.mirror.attach(t.subs)
+	gated := make([]Subscriber, len(t.subs))
+	for i, s := range t.subs {
+		gated[i] = gatedSub{t: t, s: s}
+	}
 	t.state = stateRunning
 	t.readerWG.Go(t.readRing)
-	go t.loop()
+	// The replay runs on the tracker goroutine, not here under stateMu: a
+	// subscriber stuck in its first callback must not keep Freeze from
+	// taking stateMu and closing the dispatch gate.
+	go t.loop(gated)
 }
 
 func (t *Tracker) readRing() {
@@ -324,8 +340,10 @@ func (t *Tracker) readRing() {
 	}
 }
 
-func (t *Tracker) loop() {
+func (t *Tracker) loop(subs []Subscriber) {
 	defer close(t.loopDone)
+	t.mirror.attach(subs)
+	t.publish()
 	tick := time.NewTicker(t.cfg.ReconcileEvery)
 	defer tick.Stop()
 	for {
@@ -430,19 +448,89 @@ func (t *Tracker) send(kind cmdKind) Report {
 }
 
 // Freeze stops every callback for good; membership keeps updating silently.
-// After Close it is a no-op.
+//
+// Fail-safe: the first thing it does, before anything that can fail, is
+// close the dispatch gate, which is irrevocable. Then it asks the loop to
+// freeze the mirror (drain what is queued, reconcile once more), waiting at
+// most freezeAck. If the loop does not answer in time (a callback is stuck),
+// Freeze joins the callbacks already in flight and returns a diagnostic
+// error; either way no callback is ever delivered after it returns, and
+// nothing is torn down. After Close it is a no-op.
 func (t *Tracker) Freeze() error {
 	t.stateMu.Lock()
 	defer t.stateMu.Unlock()
+	t.closeGate()
 	switch t.state {
 	case stateLoaded:
 		t.mirror.freeze()
 	case stateRunning:
-		t.send(cmdFreeze)
 		t.state = stateFrozen
+		reply := make(chan Report, 1)
+		select {
+		case t.cmdCh <- command{kind: cmdFreeze, reply: reply}:
+			select {
+			case <-reply:
+			case <-time.After(t.freezeAck):
+				t.inflight.Wait()
+				return fmt.Errorf("proctree: tracker loop did not finish freezing within %v; dispatch is closed", t.freezeAck)
+			}
+		case <-time.After(t.freezeAck):
+			t.inflight.Wait()
+			return fmt.Errorf("proctree: tracker loop did not acknowledge freeze within %v; dispatch is closed", t.freezeAck)
+		}
 	}
+	t.inflight.Wait()
 	return nil
 }
+
+func (t *Tracker) closeGate() {
+	t.gateMu.Lock()
+	t.gateClosed = true
+	t.gateMu.Unlock()
+}
+
+// gatedSub admits a callback only while the gate is open, and registers it
+// as in flight under the same lock.
+type gatedSub struct {
+	t *Tracker
+	s Subscriber
+}
+
+func (g gatedSub) admit() bool {
+	g.t.gateMu.Lock()
+	defer g.t.gateMu.Unlock()
+	if g.t.gateClosed {
+		return false
+	}
+	g.t.inflight.Add(1)
+	return true
+}
+
+func (g gatedSub) Added(m Member) error {
+	if !g.admit() {
+		return nil
+	}
+	defer g.t.inflight.Done()
+	return g.s.Added(m)
+}
+
+func (g gatedSub) Exec(m Member) error {
+	if !g.admit() {
+		return nil
+	}
+	defer g.t.inflight.Done()
+	return g.s.Exec(m)
+}
+
+func (g gatedSub) Removed(gen Gen) error {
+	if !g.admit() {
+		return nil
+	}
+	defer g.t.inflight.Done()
+	return g.s.Removed(gen)
+}
+
+func (g gatedSub) Signal() Signal { return g.s.Signal() }
 
 // Report returns the current report, or the cached one after Close.
 func (t *Tracker) Report() Report {

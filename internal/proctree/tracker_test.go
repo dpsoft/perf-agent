@@ -282,3 +282,61 @@ func TestDrainBatchIsBoundedUnderContinuousRefill(t *testing.T) {
 		t.Fatal("drainBatch never returned under a continuously refilled queue")
 	}
 }
+
+// blockingSub is a Subscriber whose next callback can be held open.
+type blockingSub struct {
+	mu      sync.Mutex
+	calls   int
+	entered chan struct{}
+	hold    chan struct{}
+}
+
+func (b *blockingSub) note() {
+	b.mu.Lock()
+	b.calls++
+	e, h := b.entered, b.hold
+	b.entered, b.hold = nil, nil
+	b.mu.Unlock()
+	if e != nil {
+		close(e)
+		<-h
+	}
+}
+func (b *blockingSub) Added(Member) error { b.note(); return nil }
+func (b *blockingSub) Exec(Member) error  { b.note(); return nil }
+func (b *blockingSub) Removed(Gen) error  { b.note(); return nil }
+func (b *blockingSub) Signal() Signal     { return SignalCFI }
+func (b *blockingSub) count() int         { b.mu.Lock(); defer b.mu.Unlock(); return b.calls }
+
+// Freeze silences dispatch before anything that can fail and holds even when
+// the loop does not answer: with a callback stuck in flight, Freeze still
+// returns (with a diagnostic error once its bound passes), after the stuck
+// callback finishes, and no callback is delivered after it returns.
+func TestFreezeSilencesDispatchEvenWhenTheLoopStalls(t *testing.T) {
+	tr, _ := startSelfTracker(t, Config{ReconcileEvery: 50 * time.Millisecond})
+	entered, hold := make(chan struct{}), make(chan struct{})
+	b := &blockingSub{entered: entered, hold: hold}
+	tr.Subscribe(b)
+	tr.freezeAck = 200 * time.Millisecond
+	tr.Run()
+	<-entered // the replayed Added of the root is stuck in the loop
+
+	errc := make(chan error, 1)
+	go func() { errc <- tr.Freeze() }()
+	time.Sleep(300 * time.Millisecond) // past the acknowledgement bound
+	close(hold)                        // the stuck callback finishes
+	var err error
+	select {
+	case err = <-errc:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Freeze did not return although the loop stalled")
+	}
+	require.Error(t, err, "the unacknowledged drain is reported")
+	after := b.count()
+	for range 20 {
+		c := exec.Command("/bin/true")
+		require.NoError(t, c.Run())
+	}
+	time.Sleep(300 * time.Millisecond)
+	require.Equal(t, after, b.count(), "a callback was delivered after Freeze returned")
+}

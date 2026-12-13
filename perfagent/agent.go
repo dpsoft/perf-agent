@@ -795,6 +795,7 @@ func (a *Agent) Start(ctx context.Context) error {
 			hostPID,
 			a.config.SystemWide,
 			cpus,
+			nil, // follow: wired with --follow-children
 		)
 		if err != nil {
 			a.cleanup()

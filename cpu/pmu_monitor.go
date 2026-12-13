@@ -9,6 +9,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/metrics"
 )
 
@@ -22,8 +23,12 @@ type PMUMonitor struct {
 	stopPolling chan struct{}
 }
 
-// NewPMUMonitor creates a new PMU monitor
-func NewPMUMonitor(pid int, systemWide bool, cpus []uint) (*PMUMonitor, error) {
+// NewPMUMonitor creates a new PMU monitor.
+//
+// follow, when non-nil, is follow mode: the program admits the tracker's
+// followed set, through its map, instead of pid_filter. The PMU keeps no
+// PID-keyed userspace state, so it needs no subscriber.
+func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Tracker) (*PMUMonitor, error) {
 	spec, err := loadCpu()
 	if err != nil {
 		return nil, fmt.Errorf("load CPU spec: %w", err)
@@ -34,8 +39,16 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint) (*PMUMonitor, error) {
 		return nil, fmt.Errorf("set system_wide variable: %w", err)
 	}
 
+	var opts *ebpf.CollectionOptions
+	if follow != nil {
+		if err := spec.Variables["follow_mode"].Set(true); err != nil {
+			return nil, fmt.Errorf("set follow_mode: %w", err)
+		}
+		opts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": follow.Map()}}
+	}
+
 	cpuObjs := &cpuObjects{}
-	if err := spec.LoadAndAssign(cpuObjs, nil); err != nil {
+	if err := spec.LoadAndAssign(cpuObjs, opts); err != nil {
 		return nil, fmt.Errorf("load CPU objects: %w", err)
 	}
 
@@ -89,8 +102,9 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint) (*PMUMonitor, error) {
 		return nil, fmt.Errorf("create CPU usage collector: %w", err)
 	}
 
-	// Configure PID filter only for targeted mode
-	if !systemWide {
+	// Configure PID filter only for targeted mode; follow mode admits the
+	// followed set instead.
+	if !systemWide && follow == nil {
 		trackValue := uint8(1)
 		if err := cpuObjs.PidFilter.Update(uint32(pid), &trackValue, ebpf.UpdateAny); err != nil {
 			_ = tp.Close()
@@ -134,6 +148,11 @@ func (m *PMUMonitor) pollLoop() {
 }
 
 // PrintMetrics prints collected metrics
+// PrintMetricsRootFirst prints a follow-mode capture, root first.
+func (m *PMUMonitor) PrintMetricsRootFirst(root uint32) {
+	m.collector.PrintMetricsRootFirst(root)
+}
+
 func (m *PMUMonitor) PrintMetrics(systemWide, perPID bool) {
 	m.collector.PrintMetrics(systemWide, perPID)
 }

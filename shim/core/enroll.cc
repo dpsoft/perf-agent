@@ -14,6 +14,8 @@
 
 namespace perfagent {
 
+void (*enroll_after_setup_hook)(void) = nullptr;
+
 const char *enroll_result_name(EnrollResult r) {
     switch (r) {
         case kEnrollDisabled:   return "disabled";
@@ -61,13 +63,17 @@ bool enroll_name_from_maps(const char *maps_path, unsigned long addr,
     return ok;
 }
 
-EnrollResult enroll_connect(const char *name, unsigned timeout_ms) {
-    return enroll_connect_until(name, Deadline::in(timeout_ms));
-}
+namespace {
 
+// The rendezvous, against either a deadline the caller already holds
+// (`given`), or one taken from `timeout_ms` right after setup. The legacy
+// unsigned-budget API has always started its clock there - after the address
+// is built and the socket exists - so slow setup never eats the wait the
+// operator configured; grant mode passes the deadline it is already spending.
+//
 // The budget is ONE absolute deadline for the whole rendezvous - connect and
 // reply together - not a per-syscall timeout; see deadline.h.
-EnrollResult enroll_connect_until(const char *name, const Deadline &dl) {
+EnrollResult connect_and_wait(const char *name, const Deadline *given, unsigned timeout_ms) {
     if (!name || !*name) return kEnrollNoAddress;
     const size_t nlen = strlen(name);
     struct sockaddr_un sa;
@@ -83,6 +89,8 @@ EnrollResult enroll_connect_until(const char *name, const Deadline &dl) {
 
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return kEnrollError;
+    if (enroll_after_setup_hook) enroll_after_setup_hook();
+    const Deadline dl = given ? *given : Deadline::in(timeout_ms);
 
     EnrollResult res = kEnrollError;
     for (;;) {
@@ -153,6 +161,16 @@ EnrollResult enroll_connect_until(const char *name, const Deadline &dl) {
     return res;
 }
 
+}  // namespace
+
+EnrollResult enroll_connect(const char *name, unsigned timeout_ms) {
+    return connect_and_wait(name, nullptr, timeout_ms);
+}
+
+EnrollResult enroll_connect_until(const char *name, const Deadline &dl) {
+    return connect_and_wait(name, &dl, 0);
+}
+
 unsigned enroll_timeout_ms(unsigned dflt) {
     const char *v = getenv("PERFAGENT_GPU_ENROLL_TIMEOUT_MS");
     if (!v || !*v) return dflt;
@@ -170,22 +188,30 @@ bool enroll_self_name(char *out, size_t outsz) {
     return enroll_name_from_maps("/proc/self/maps", (unsigned long)self, out, outsz);
 }
 
+namespace {
+
+// Our own rendezvous name. Our own address, not a caller-supplied one: this
+// translation unit is linked into the shim itself, so the mapping that
+// contains it is the mapping the consumer's uprobes are attached to. Taking a
+// caller's function address instead would risk a PLT entry in another object.
+bool own_name(char *name, size_t namesz) {
+    const void *self = (const void *)&enroll_with_consumer;
+    return enroll_name_from_maps("/proc/self/maps", (unsigned long)self, name, namesz);
+}
+
+}  // namespace
+
 EnrollResult enroll_with_consumer(unsigned timeout_ms) {
     if (timeout_ms == 0) return kEnrollDisabled;
-    return enroll_with_consumer_until(Deadline::in(timeout_ms));
+    char name[sizeof(((struct sockaddr_un *)nullptr)->sun_path)];
+    // Discovery first, then the budget: as it always was.
+    if (!own_name(name, sizeof(name))) return kEnrollNoAddress;
+    return enroll_connect(name, timeout_ms);
 }
 
 EnrollResult enroll_with_consumer_until(const Deadline &dl) {
     char name[sizeof(((struct sockaddr_un *)nullptr)->sun_path)];
-    // Our own address, not a caller-supplied one: this translation unit is
-    // linked into the shim itself, so the mapping that contains it is the
-    // mapping the consumer's uprobes are attached to. Taking a caller's
-    // function address instead would risk a PLT entry in another object.
-    const void *self = (const void *)&enroll_with_consumer;
-    if (!enroll_name_from_maps("/proc/self/maps", (unsigned long)self, name,
-                               sizeof(name))) {
-        return kEnrollNoAddress;
-    }
+    if (!own_name(name, sizeof(name))) return kEnrollNoAddress;
     return enroll_connect_until(name, dl);
 }
 

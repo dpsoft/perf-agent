@@ -107,6 +107,12 @@ enum EnrollResult {
 // A stable short name for logs. Never null.
 const char *enroll_result_name(EnrollResult r);
 
+// Test seam: when set, called once per connect attempt after the address is
+// built and the socket exists, before any wait. Null in production. It lets
+// a test delay setup deterministically, to check where each API starts its
+// deadline.
+extern void (*enroll_after_setup_hook)(void);
+
 // Builds the rendezvous name (without the leading NUL of the abstract
 // namespace) for the mapping that contains `addr`, reading `maps_path` in
 // the /proc/<pid>/maps format. Separated from the socket work so the name

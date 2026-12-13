@@ -185,6 +185,38 @@ int main() {
         close(lfd);
     }
 
+    // ---- where each API starts its deadline -----------------------------
+    //
+    // The legacy unsigned-budget call starts its deadline AFTER the address
+    // is built and the socket exists, so slow setup never eats the wait the
+    // operator configured. The _until call spends a deadline the caller
+    // already holds: setup comes out of it, which is what lets grant and
+    // enroll share one budget.
+    {
+        const char *n = "perfagent-gpu-enroll.test.origin";
+        const int lfd = bind_abstract(n);
+        perfagent::enroll_after_setup_hook = [] { usleep(150 * 1000); };
+
+        std::thread t1 = serve_once(lfd, 0, 1000);
+        long t0 = mono_ms();
+        assert(enroll_connect(n, 200) == kEnrollTimedOut);
+        long elapsed = mono_ms() - t0;
+        assert(elapsed >= 330 && "legacy enroll_connect started its budget before setup");
+        t1.join();
+
+        std::thread t2 = serve_once(lfd, 0, 1000);
+        t0 = mono_ms();
+        assert(perfagent::enroll_connect_until(n, perfagent::Deadline::in(200)) ==
+               kEnrollTimedOut);
+        elapsed = mono_ms() - t0;
+        assert(elapsed <= 260 && "enroll_connect_until renewed the caller's deadline");
+        // The silent server may still hold an accepted connection; release it.
+        t2.join();
+
+        perfagent::enroll_after_setup_hook = nullptr;
+        close(lfd);
+    }
+
     // ---- the two phases share one budget, they do not each get it --------
     //
     // A listener that accepts and never answers spends the whole budget in

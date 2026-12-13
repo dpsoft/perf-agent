@@ -554,18 +554,23 @@ func TestHubUnderChurn(t *testing.T) {
 	h := NewHub(maxClients, 10*time.Millisecond, time.Second)
 	addr := startHub(t, h)
 	var closing atomic.Bool
+	// Sequence numbers run on across both rounds: a client that joins in
+	// the second round is first sent the latest state, which may be the
+	// first round's.
+	var seqs [publishers]atomic.Int64
 
 	churn := func(d, closeAt time.Duration) {
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
 		for p := range publishers {
 			wg.Go(func() {
-				for seq := 1; ; seq++ {
+				for {
 					select {
 					case <-stop:
 						return
 					default:
 					}
+					seq := seqs[p].Add(1)
 					if err := h.Publish(fmt.Appendf(nil, `{"p":"%d","seq":%d}`, p, seq)); err != nil {
 						t.Errorf("Publish: %v", err)
 						return

@@ -25,7 +25,7 @@ Handles and views are explicit and immutable: every call names its `handle` and 
 
 ## GPU rules
 
-- A width under `[gpu:launch]` is a sample of launches, not a share of GPU time.
+- When launches were sampled (a period above 1), a width under `[gpu:launch]` is a sample of launches, not a share of GPU time, and the view's sampling `notes` say so. At period 1 every launch kept its stack: no such note is given, and the width covers all launches.
 - `[gpu:launch unsampled]` has no caller and is never attributed to a stack.
 - Nothing is multiplied by the sample period to get launches, executions or time: it is never multiplied by the sample period.
 - Executions come only from a checked execlog (`open` reports whether one was accepted and why not). Never count samples or execlog rows as executions.

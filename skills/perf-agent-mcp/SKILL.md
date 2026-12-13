@@ -33,7 +33,7 @@ Every call names its `handle` and `view`; nothing is "current". The exceptions: 
 - Integers are decimal strings. Quote them as strings; never turn them into floats. The exception is source line numbers, which are JSON integers.
 - A fact is `ok`, `zero` or `unavailable`. Unavailable is not zero: never report it as 0.
 - Say which denominator a share uses (`view_total`, the parent, ...).
-- A width under `[gpu:launch]` is a sample of launches, not a share of GPU time. Never multiply anything by the sample period to get launches, executions or time.
+- When launches were sampled (a period above 1), a width under `[gpu:launch]` is a sample of launches, not a share of GPU time; the sampling `notes` say so. At period 1 every launch kept its stack and there is no such note. Never multiply anything by the sample period to get launches, executions or time.
 - Executions come only from an accepted execlog. Never count samples as executions.
 - `source_unverified` lines are NOT VERIFIED as the code that ran: they may be the exact file, but nothing proves it. Do not present them as verified.
 - A diff shows presence, not cause: a function missing from one side may have moved, been inlined or lost its symbols.

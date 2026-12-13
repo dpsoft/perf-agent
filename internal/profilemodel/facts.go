@@ -397,8 +397,9 @@ func (v *View) serialization(n *Node) (Serialization, error) {
 
 // samplingNotes states launch sampling for the view exactly as Fold does:
 // the period is the gpu_sample_period value with the largest total (ties
-// to the smaller string), counted over every sample carrying the label,
-// and nothing is said when the view's total is 0.
+// to the smaller string), counted over every sample carrying the label;
+// nothing is said when the view's total is 0, and no period is named when
+// every launch was sampled.
 func (v *View) samplingNotes(unsampled int64) ([]string, error) {
 	if v.Total == 0 {
 		return nil, nil
@@ -424,6 +425,11 @@ func (v *View) samplingNotes(unsampled int64) ([]string, error) {
 		if !found || total > totals[period] || (total == totals[period] && p < period) {
 			period, found = p, true
 		}
+	}
+	// One distinct period of 1 means every launch kept its stack, which
+	// Fold reports with no period note (foldedstacks.EveryLaunchSampled).
+	if len(totals) == 1 && period == "1" {
+		period = ""
 	}
 	return foldedstacks.SamplingNotes(unsampled, v.Total, period, carrying), nil
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -132,6 +131,20 @@ func TestSamplingSemanticsCarryTheNoteUnscaled(t *testing.T) {
 	wantUnavailable(t, "cpu unsampled", cpu.UnsampledPortion, ReasonNotGPUView)
 	if cpu.Notes != nil {
 		t.Fatalf("cpu notes %q", cpu.Notes)
+	}
+}
+
+// At period 1 every launch carried its stack, so the call path under
+// [gpu:launch] is all launches, not a sample of them, and Fold says nothing.
+func TestEveryLaunchSampledHasNoSamplingNote(t *testing.T) {
+	period1 := map[string][]string{foldedstacks.SamplePeriodLabel: {"1"}}
+	raw := gpuProfile(
+		fx{stack: []string{"main", "[gpu:launch]", "[gpu:kernel:k]"}, value: 5, labels: period1},
+		fx{stack: []string{"main", "[gpu:launch]", "[gpu:kernel:j]"}, value: 3, labels: period1},
+	)
+	v := viewWithLog(t, raw, nil)
+	if pf := factsAt(t, v, "main", "[gpu:launch]"); len(pf.Notes) != 0 {
+		t.Fatalf("notes %q, want none at period 1", pf.Notes)
 	}
 }
 
@@ -433,8 +446,14 @@ func TestPathFactsJSONKeys(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(back, pf) {
-		t.Fatalf("round trip\n got %+v\nwant %+v", back, pf)
+	// The unexported rounding policy and exact ratio are not on the wire, so
+	// the round trip is judged on the JSON it produces.
+	again, err := json.Marshal(back)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(again) != string(b) {
+		t.Fatalf("round trip\n got %s\nwant %s", again, b)
 	}
 
 	root, err := v.Facts(v.Root.ID, nil)

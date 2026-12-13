@@ -207,7 +207,16 @@ func (f *grantFollow) Current(pid uint32) (proctree.Gen, bool, error) {
 	return proctree.Gen{TGID: pid, StartNS: s}, ok, nil
 }
 func (f *grantFollow) Subscribe(proctree.Subscriber) {}
-func (f *grantFollow) CountFailure(proctree.Signal)  {}
+func (f *grantFollow) Followed() ([]proctree.Gen, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]proctree.Gen, 0, len(f.gens))
+	for p, s := range f.gens {
+		out = append(out, proctree.Gen{TGID: p, StartNS: s})
+	}
+	return out, nil
+}
+func (f *grantFollow) CountFailure(proctree.Signal) {}
 
 // followAll makes every pid followed at generation 1, for tests that do not
 // know their clients' pids in advance.

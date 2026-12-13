@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,6 +266,22 @@ func (t *Tracker) Current(pid uint32) (Gen, bool, error) {
 		return Gen{}, false, errors.New("proctree: tracker closed")
 	}
 	return t.kt.current(pid)
+}
+
+// Followed lists every generation the kernel map follows right now, read
+// from the map itself: complete from the end of Start, before Run has
+// published a view. An iteration error is an error, never a short list.
+func (t *Tracker) Followed() ([]Gen, error) {
+	t.qmu.RLock()
+	defer t.qmu.RUnlock()
+	if t.qclosed {
+		return nil, errors.New("proctree: tracker closed")
+	}
+	snap, err := t.kt.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return slices.Collect(maps.Keys(snap)), nil
 }
 
 // Members returns the current member of every followed TGID.

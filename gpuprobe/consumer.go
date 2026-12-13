@@ -40,6 +40,7 @@ import (
 
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/kernelver"
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/internal/usdt"
@@ -546,6 +547,8 @@ type Stats struct {
 	// HealthRecords counts gpu_health_v1 records decoded (quota mode only
 	// attaches their probe).
 	HealthRecords uint64
+	// Quota is the --gpu-max-workers ledger's report; nil without a quota.
+	Quota *gpuquota.Report
 	// SequenceGaps counts batch-sequence positions that never arrived, per
 	// (kind, pid) stream. Producer threads take sequence numbers before they
 	// emit, so batches arrive out of order; a position is counted only once a
@@ -1670,6 +1673,8 @@ type Consumer struct {
 	// quota is set in quota mode only (see quotaHooks); nil leaves every
 	// path exactly as it is without a quota.
 	quota *quotaHooks
+	// qs is quota mode's ledger, watcher and endpoints; nil without a quota.
+	qs *quotaState
 	// enroll serves the startup rendezvous that makes those tables exist
 	// before the first probe fires. Nil when the address could not be bound,
 	// which is not fatal: producers then register lazily on their first
@@ -1886,9 +1891,27 @@ func Attach(cfg Config) (c *Consumer, err error) {
 			err = serr
 			return
 		}
-		cfg.Follow.Subscribe(newGPUFollower(owners, c.unwind, shims))
+		follower := newGPUFollower(owners, c.unwind, shims)
+		if cfg.Quota != nil {
+			// Quota mode: prove the kernel, own both endpoints and charge the
+			// running workers before anything is served. See startQuota.
+			q, qerr := startQuota(cfg, c.unwind)
+			if qerr != nil {
+				err = qerr
+				return
+			}
+			c.qs, c.quota = q, q.hooks
+			follower.cfiAllowed = q.cfiAllowedGen
+		}
+		cfg.Follow.Subscribe(follower)
+	} else if cfg.Quota != nil {
+		err = errors.New("--gpu-max-workers needs --follow-children")
+		return
 	}
-	if cfg.PID != 0 {
+	// In quota mode there is no eager GPU CFI: at startup every running
+	// worker is an unknown, which gets CFI only once it proves itself (an
+	// authenticated enrolment or a valid execution).
+	if cfg.PID != 0 && c.qs == nil {
 		// Eager, and synchronous: one known process, and the cost is paid
 		// once at startup rather than against a live profiled application.
 		// This is what unwind/dwarfagent does for a per-PID profiler, where
@@ -1900,7 +1923,7 @@ func Attach(cfg Config) (c *Consumer, err error) {
 	// install their tables here: none of them can use the rendezvous, because
 	// all of them are already past the point where it would have caught them.
 	for _, p := range cfg.EagerPIDs {
-		if p <= 0 || p == cfg.PID {
+		if p <= 0 || p == cfg.PID || c.qs != nil {
 			continue
 		}
 		_, _ = c.unwind.registerNow(uint32(p)) //nolint:gosec // bounds-checked above
@@ -1921,7 +1944,12 @@ func Attach(cfg Config) (c *Consumer, err error) {
 	// Best-effort, never fatal, for the same reason as everything else here:
 	// a consumer with no rendezvous still profiles, registers lazily, and
 	// says so in Stats.UnwindEnrollListening.
-	if el, eerr := newEnrollListener(cfg, c.unwind); eerr != nil {
+	if c.qs != nil {
+		// Bound exclusively by startQuota; serving starts now, after the
+		// bootstrap accounting and before the link exists.
+		c.enroll = c.qs.enroll
+		c.qs.start()
+	} else if el, eerr := newEnrollListener(cfg, c.unwind); eerr != nil {
 		c.enrollErr = eerr.Error()
 	} else {
 		c.enroll = el
@@ -3489,6 +3517,10 @@ func (c *Consumer) Stats() Stats {
 	en := c.enroll.snapshot()
 	out.UnwindEnrollListening = c.enroll != nil
 	out.UnwindEnrollAddress = c.enroll.address()
+	if c.qs != nil {
+		r := c.qs.report()
+		out.Quota = &r
+	}
 	out.UnwindEnrollRequests = en.requests
 	out.UnwindEnrollConfirmed = en.confirmed
 	out.UnwindEnrollRefused = en.refused
@@ -3665,6 +3697,11 @@ func (c *Consumer) Close() error {
 	// mid-offer is released rather than left writing into a consumer that
 	// has gone.
 	if err := c.cubin.close(); err != nil {
+		errs = append(errs, err)
+	}
+	// Quota mode's grant endpoint and death watcher (its enroll listener is
+	// c.enroll, already closed above; closing it again is a no-op).
+	if err := c.qs.close(); err != nil {
 		errs = append(errs, err)
 	}
 	c.unwind.close()

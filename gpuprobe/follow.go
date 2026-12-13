@@ -18,6 +18,9 @@ type FollowSource interface {
 	Current(pid uint32) (proctree.Gen, bool, error)
 	Subscribe(s proctree.Subscriber)
 	CountFailure(s proctree.Signal)
+	// Followed lists every followed generation now; quota mode accounts
+	// for the running workers from it before serving any grant.
+	Followed() ([]proctree.Gen, error)
 }
 
 var _ FollowSource = (*proctree.Tracker)(nil)

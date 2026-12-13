@@ -285,6 +285,15 @@ perf-agent --gpu --gpu-shim "$CUDA_INJECTION64_PATH" --pid "$ROOT" --follow-chil
   A worker that started while no agent was running is dormant for life too.
 - **Only death frees a slot.** A worker's slot is released when the kernel
   reports its whole process gone, never on a guess.
+- **Same network namespace.** The worker finds the agent through an abstract
+  Unix socket, and those are per network namespace. The agent and the
+  application must share it (host networking, or the same pod): an agent in
+  another network namespace is never found, and every grant-mode worker
+  stays dormant (`grant=no-listener` in its log). The same rule already
+  applies to the startup rendezvous.
+- **Bursts are bounded.** The agent answers grant requests at up to 256 at
+  once and 64 per second afterwards, per user; requests beyond that get no
+  (`denied_throttled` in the report), and those workers stay dormant.
 - **One agent per shim.** The agent refuses to start if it cannot own both
   the grant endpoint and the enroll endpoint for the shim: "another collector
   owns the GPU grant or enroll endpoint for this shim". It needs Linux 6.5 or
@@ -295,15 +304,22 @@ perf-agent --gpu --gpu-shim "$CUDA_INJECTION64_PATH" --pid "$ROOT" --follow-chil
 A new agent does not know which workers the previous one granted, and a
 worker can be between its yes and loading CUPTI. So before it answers anyone,
 the agent counts every running worker that maps the shim as possibly active
-(`unknown`), and grants new workers only while the total stays under the
-limit. With `--gpu-max-workers=4` and 2 workers still running from before, 2
-new workers can be granted. An unknown worker that asks again may be granted
-without taking a second slot. If the running workers exceed the limit, no
-new worker is granted until enough of them exit. If the ledger
-(`--gpu-max-workers-ledger`, default 4096 records) cannot hold every running
-worker, the agent refuses to start rather than undercount. The GPU stacks of
-workers that were active before a restart use frame pointers until they
-enrol again or produce valid GPU data.
+(`unknown`) — dormant workers included, because it cannot tell them apart —
+and grants new workers only while that count stays under the limit.
+
+- With `--gpu-max-workers=4` and only 2 workers still running from before,
+  2 new workers can be granted.
+- With 64 workers running (4 active, 60 dormant) and the same limit, all 64
+  count. No new worker is granted until about 61 of them have exited; with an
+  application that recycles its workers, grants resume as the old generation
+  is replaced.
+- An unknown worker that asks again may be granted without taking a second
+  slot.
+
+If the ledger (`--gpu-max-workers-ledger`, default 4096 records) cannot hold
+every running worker, the agent refuses to start rather than undercount. The
+GPU stacks of workers that were active before a restart use frame pointers
+until they enrol again or produce valid GPU data.
 
 ### The report
 
@@ -314,7 +330,17 @@ follow: gpu_workers: mode=count 4 target=4 live=64 charged=4 granted=4 unknown=0
 ```
 
 `target`, `live`, `charged`, `overshoot` and `exhausted` describe the workers
-alive at the end; the other counts cover the whole run. Then one line per
+alive at the end; the other counts cover the whole run. A second line says
+what the grant endpoint saw:
+
+```
+follow: gpu_grant: requests=64 dropped=0 malformed=0 accept_retries=0 denied_unbound=0 watch_errors=0 last_error=""
+```
+
+`dropped` counts requests answered with nothing because they could not be
+tied to a followed process — a `--pid` that is not the workers' ancestor,
+or, for an agent that is not root, workers of another user — and
+`last_error` says why. Then one line per
 active worker that is not confirmed healthy, or that reported a CUPTI enable
 failure, at most 64:
 

@@ -210,10 +210,30 @@ int main() {
                kEnrollTimedOut);
         elapsed = mono_ms() - t0;
         assert(elapsed <= 260 && "enroll_connect_until renewed the caller's deadline");
-        // The silent server may still hold an accepted connection; release it.
+        // The deadline may have run out in setup, before any connect: then the
+        // server is still in accept, and only shutting the listener wakes it.
+        shutdown(lfd, SHUT_RDWR);
         t2.join();
 
         perfagent::enroll_after_setup_hook = nullptr;
+        close(lfd);
+    }
+
+    // ---- setup longer than the caller's deadline: no connect at all -------
+    //
+    // The hook outlasts the deadline, so _until must give up without ever
+    // reaching the server, and the test must still come down cleanly.
+    {
+        const char *n = "perfagent-gpu-enroll.test.origin-spent";
+        const int lfd = bind_abstract(n);
+        perfagent::enroll_after_setup_hook = [] { usleep(300 * 1000); };
+        std::thread t = serve_once(lfd, 0, 1000);
+        assert(perfagent::enroll_connect_until(n, perfagent::Deadline::in(200)) ==
+               kEnrollTimedOut);
+        perfagent::enroll_after_setup_hook = nullptr;
+        // Nothing connected, so the server is still in accept: wake it.
+        shutdown(lfd, SHUT_RDWR);
+        t.join();
         close(lfd);
     }
 

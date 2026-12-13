@@ -290,7 +290,14 @@ type Config struct {
 	// ShimPath is the ELF carrying the perfagent USDT probes.
 	ShimPath string
 	// PID restricts the attachment to one process; zero is system-wide.
+	// With Follow it is the followed tree's root.
 	PID int
+
+	// Follow, when non-nil, is follow mode: the uprobes are attached for
+	// every process (PID 0) and the program admits batches from the
+	// followed set only; the rendezvous and cubin listeners serve followed
+	// PIDs; CFI ownership is fenced by owner epochs.
+	Follow FollowSource
 
 	// ShimFiles is the set of shim inodes to attach to. When non-empty it
 	// supersedes ShimPath.
@@ -519,6 +526,9 @@ type Stats struct {
 	// Batches and Records count what arrived and was normalized.
 	Batches uint64
 	Records uint64
+	// NotFollowed counts batches the program refused because their process
+	// is not in the followed set (follow mode only).
+	NotFollowed uint64
 	// SequenceGaps counts batch-sequence positions that never arrived, per
 	// (kind, pid) stream. Producer threads take sequence numbers before they
 	// emit, so batches arrive out of order; a position is counted only once a
@@ -1808,7 +1818,15 @@ func Attach(cfg Config) (c *Consumer, err error) {
 		m.MaxEntries = size
 	}
 
-	if err = spec.LoadAndAssign(&c.objs, nil); err != nil {
+	var loadOpts *ebpf.CollectionOptions
+	if cfg.Follow != nil {
+		if err = spec.Variables["follow_mode"].Set(true); err != nil {
+			err = fmt.Errorf("set follow_mode: %w", err)
+			return
+		}
+		loadOpts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": cfg.Follow.Map()}}
+	}
+	if err = spec.LoadAndAssign(&c.objs, loadOpts); err != nil {
 		err = fmt.Errorf("load gpu usdt objects: %w", err)
 		return
 	}
@@ -1901,7 +1919,7 @@ func Attach(cfg Config) (c *Consumer, err error) {
 			Addresses:     addrs,
 			RefCtrOffsets: refCtrs,
 			Cookies:       cookies,
-			PID:           uint32(cfg.PID),
+			PID:           uprobePID(cfg),
 		})
 		if err != nil {
 			err = fmt.Errorf("uprobe_multi attach to %s (needs Linux 6.6+): %w", sf.Path, err)
@@ -3364,6 +3382,14 @@ func (c *Consumer) Stats() Stats {
 	out.DecodeFailures = c.decodeFailures.snapshot()
 	out.DecodeReasonsUnrecorded = c.decodeFailures.unrecorded
 	out.KernelDroppedByKind, out.KernelDropReadErrors = readKindCounts(c.objs.Dropped)
+	if c.objs.GpuNotFollowed != nil {
+		var per []uint64
+		if err := c.objs.GpuNotFollowed.Lookup(uint32(0), &per); err == nil {
+			for _, v := range per {
+				out.NotFollowed += v
+			}
+		}
+	}
 	out.KernelDropped = out.KernelDroppedByKind.Total()
 	out.KernelStacksMissing = c.sumPerKind(c.objs.StacksMissing)
 	// Why each of those captures failed. StackWalkEmpty already carries the

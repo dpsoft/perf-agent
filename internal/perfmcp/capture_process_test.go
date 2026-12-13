@@ -556,5 +556,16 @@ func TestARestartRightAfterAKillAnswersTheCaptureInProgress(t *testing.T) {
 	if m, ok := e.manifest(1, "run"); !ok || m.Outcome != captureInterrupted {
 		t.Errorf("capture 001: %+v (found %v), want interrupted", m, ok)
 	}
+	// The answer can come from the manifest while recovery is still
+	// removing the intent, its heartbeat and its temporaries; the
+	// invariant holds once it has.
+	if !eventuallyTrue(30*time.Second, func() bool {
+		left, _ := filepath.Glob(filepath.Join(e.series(), "*"+intentSuffix))
+		hbs, _ := filepath.Glob(filepath.Join(e.series(), "*"+heartbeatSuffix))
+		tmps, _ := filepath.Glob(filepath.Join(e.series(), ".*.tmp-*"))
+		return len(left)+len(hbs)+len(tmps) == 0
+	}) {
+		t.Log("recovery left the intent or a temporary for 30s")
+	}
 	e.invariant()
 }

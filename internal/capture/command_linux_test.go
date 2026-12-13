@@ -40,7 +40,9 @@ func TestCheckCommandFileRefusesSetuidAndCaps(t *testing.T) {
 	targetError(t, CheckCommandFile(link), CodeInvalidArgument, "setuid")
 
 	// The path came from the agent: a message repeats it cut, and once.
-	long := filepath.Join(dir, strings.Repeat("y", 200))
+	// A short fixed root, so the cut lands inside the long name whatever
+	// TMPDIR is.
+	long := filepath.Join("/nonexistent-perf-agent", strings.Repeat("y", 200))
 	e := CheckCommandFile(long)
 	targetError(t, e, CodeInvalidArgument, "no such file")
 	if strings.Contains(e.Error(), strings.Repeat("y", maxEcho)) || strings.Count(e.Error(), "…") != 1 || strings.Count(e.Error(), "/yy") != 1 {

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,8 +244,10 @@ func TestQuotaPercentTenOfSixtyFour(t *testing.T) {
 	assert.Equal(t, 7, num(t, f, "target"), run.out)
 }
 
-// activeIntervals reads the granted stubs' lifetimes from workers.sh's
-// timing files.
+// grantedIntervals reads every granted stub's lifetime from workers.sh's
+// timing files. A stub still running has no end yet and counts as open to the
+// end of time; a granted stub without a start record, or a malformed record,
+// fails the test rather than being left out.
 func (w quotaWorkers) grantedIntervals(t *testing.T) [][2]int64 {
 	t.Helper()
 	var out [][2]int64
@@ -252,14 +255,19 @@ func (w quotaWorkers) grantedIntervals(t *testing.T) [][2]int64 {
 		if !strings.Contains(l, "grant=granted\n") {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(w.out, strings.TrimSuffix(name, ".log")+".t"))
-		if err != nil {
-			continue // still running at the end of the test
+		base := filepath.Join(w.out, strings.TrimSuffix(name, ".log"))
+		b, err := os.ReadFile(base + ".t0")
+		require.NoError(t, err, "granted stub %s has no start record", name)
+		t0, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+		require.NoError(t, err, "granted stub %s: start record %q", name, b)
+		end := int64(math.MaxInt64)
+		if b, err := os.ReadFile(base + ".t"); err == nil {
+			var s0, s1 int64
+			_, err := fmt.Sscanf(string(b), "%d %d", &s0, &s1)
+			require.NoError(t, err, "granted stub %s: timing record %q", name, b)
+			end = s1
 		}
-		var t0, t1 int64
-		if _, err := fmt.Sscanf(string(b), "%d %d", &t0, &t1); err == nil {
-			out = append(out, [2]int64{t0, t1})
-		}
+		out = append(out, [2]int64{t0, end})
 	}
 	return out
 }
@@ -274,10 +282,14 @@ func maxOverlap(iv [][2]int64, slack int64) int {
 	}
 	var evs []ev
 	for _, x := range iv {
-		if x[1]-slack <= x[0] {
+		end := x[1]
+		if end != math.MaxInt64 {
+			end -= slack
+		}
+		if end <= x[0] {
 			continue
 		}
-		evs = append(evs, ev{x[0], 1}, ev{x[1] - slack, -1})
+		evs = append(evs, ev{x[0], 1}, ev{end, -1})
 	}
 	slices.SortFunc(evs, func(a, b ev) int {
 		if a.at != b.at {
@@ -440,4 +452,29 @@ func TestHealthReachesReplacementCollector(t *testing.T) {
 	require.NotEmpty(t, line, "the replacement collector never received the worker's health:\n%s", runB.out)
 	assert.Contains(t, line, "enable_failed=1")
 	assert.Equal(t, 1, num(t, gpuWorkers(t, runB.out), "adopted"), runB.out)
+}
+
+// The overlap check sees an excess among workers that have not finished:
+// five granted lifetimes, open at once, none with a recorded end.
+func TestMaxOverlapCountsUnfinishedLifetimes(t *testing.T) {
+	open := int64(math.MaxInt64)
+	iv := [][2]int64{{100, open}, {200, open}, {300, open}, {400, 5000}, {500, open}}
+	require.Equal(t, 5, maxOverlap(iv, 300))
+	// Ends that fall within the slack of a later start do not overlap it.
+	require.Equal(t, 1, maxOverlap([][2]int64{{0, 1100}, {1000, 2000}}, 300))
+}
+
+// Five granted workers still running (a start record, no end yet) are all
+// counted, so an excess among recycled grants cannot hide behind workers
+// that have not exited.
+func TestGrantedIntervalsIncludeRunningWorkers(t *testing.T) {
+	w := quotaWorkers{out: t.TempDir()}
+	for i := range 5 {
+		base := filepath.Join(w.out, fmt.Sprintf("w1-%d-1", i))
+		require.NoError(t, os.WriteFile(base+".log", []byte("stub: pid=1 activation=grant grant=granted\n"), 0o644))
+		require.NoError(t, os.WriteFile(base+".t0", []byte(strconv.Itoa(1000+i)+"\n"), 0o644))
+	}
+	iv := w.grantedIntervals(t)
+	require.Len(t, iv, 5)
+	require.Equal(t, 5, maxOverlap(iv, 300), "running granted workers were left out")
 }

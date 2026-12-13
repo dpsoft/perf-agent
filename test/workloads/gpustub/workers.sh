@@ -9,20 +9,28 @@
 # and starts N more. With RECYCLE_S, each of the first wave's slots restarts
 # its stub every time it exits, until TOTAL_S seconds have passed.
 #
-# Each stub's stderr goes to OUTDIR/w<wave>-<slot>-<k>.log, and
-# OUTDIR/w<wave>-<slot>-<k>.t holds its start and end in CLOCK_REALTIME ns.
+# Each stub's stderr goes to OUTDIR/w<wave>-<slot>-<k>.log; .t0 holds its
+# start (written before the launch) and .t its start and end, written as soon
+# as it exits, in CLOCK_REALTIME ns. A running stub has a .t0 and no .t.
 # The activation mode (PERFAGENT_GPU_ACTIVATION) and any other stub setting
 # come from the environment.
 set -u
 STUB=$1 OUT=$2 N=$3 LAUNCHES=$4 LINGER=$5 WAVES=${6:-1} RECYCLE=${7:-0} TOTAL=${8:-0}
 
 run_one() { # wave slot k
-	t0=$(date +%s%N)
-	# The stub lingers until LINGER_MS or EOF on stdin, so its stdin is a
-	# pipe that stays open for longer than the linger.
-	sleep $((LINGER / 1000 + 5)) | "$STUB" "$LAUNCHES" 20000 8 "$LINGER" 2>"$OUT/w$1-$2-$3.log"
-	t1=$(date +%s%N)
-	echo "$t0 $t1" >"$OUT/w$1-$2-$3.t"
+	base="$OUT/w$1-$2-$3"
+	# The stub lingers until LINGER_MS or EOF on stdin, so its stdin is a fifo
+	# fed by a sleep that outlasts the linger, killed once the stub exits.
+	mkfifo "$base.fifo"
+	sleep $((LINGER / 1000 + 5)) >"$base.fifo" &
+	feeder=$!
+	# Start before the launch, end as soon as the stub exits: a stub still
+	# running has a .t0 and no .t.
+	date +%s%N >"$base.t0"
+	"$STUB" "$LAUNCHES" 20000 8 "$LINGER" <"$base.fifo" 2>"$base.log"
+	echo "$(cat "$base.t0") $(date +%s%N)" >"$base.t"
+	kill "$feeder" 2>/dev/null
+	rm -f "$base.fifo"
 }
 
 slot() { # wave slot

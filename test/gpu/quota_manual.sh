@@ -49,10 +49,20 @@ duration=$((WORK_SECS + RECYCLE + 15))
 	--gpu-max-workers="$SPEC" --duration "${duration}s" \
 	--gpu-output "$OUT/gpu.pb.gz" >"$OUT/agent.log" 2>&1 &
 agent=$!
+ready=0
 for _ in $(seq 1 300); do
-	grep -q "follow: delivering process lifecycle events" "$OUT/agent.log" && break
+	if grep -q "follow: delivering process lifecycle events" "$OUT/agent.log"; then
+		ready=1
+		break
+	fi
+	kill -0 "$agent" 2>/dev/null || break
 	sleep 0.1
 done
+if [ "$ready" -ne 1 ]; then
+	echo "FAIL: the agent never attached; workers not started. Agent log:"
+	cat "$OUT/agent.log"
+	exit 1
+fi
 touch "$OUT/go"
 
 # The workers are the root's descendants; libcupti in a worker's maps means it
@@ -89,21 +99,34 @@ gpu=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,noun
 } >"$OUT/workers.csv"
 
 wait "$agent"
+agent_rc=$?
 line=$(grep "follow: gpu_workers:" "$OUT/agent.log")
-target=$(sed -n 's/.* target=\([0-9]*\).*/\1/p' <<<"$line")
+field() { sed -n "s/.* $1=\([0-9]*\).*/\1/p" <<<"$line"; }
+target=$(field target)
+granted=$(field granted)
+final_mapped=$(tail -1 "$OUT/samples.log" | sed -n 's/.*mapped=\([0-9]*\).*/\1/p')
 echo "$line"
-echo "max libcupti-mapped workers at once: $max_mapped (target at the end: ${target:-n/a})"
+echo "max libcupti-mapped workers at once: $max_mapped; at the last sample: ${final_mapped:-n/a}; granted: ${granted:-n/a}; target at the end: ${target:-n/a}"
 echo "per-worker readings: $OUT/workers.csv ($(grep -c ',n/a' "$OUT/workers.csv") rows with a missing reading)"
 grep "follow: gpu_worker:" "$OUT/agent.log" | head -5
+
 status=0
+fail() { echo "FAIL: $*"; status=1; }
+[ "$agent_rc" -eq 0 ] || fail "perf-agent exited with $agent_rc (log: $OUT/agent.log)"
+[ -n "$line" ] && [ -n "$target" ] && [ -n "$granted" ] || fail "no gpu_workers report line"
+[ "$max_mapped" -ge 1 ] || fail "no worker activated CUPTI: this run shows nothing about the quota"
+ready_workers=$(grep -c '^ready' "$OUT/workers.out")
+[ "$ready_workers" -ge 1 ] || fail "no CUDA worker finished its work (workers.out)"
 # In count mode the cap is N at every sample, recycling or not.
 case "$SPEC" in
 *%) ;;
-*)
-	if [ "$max_mapped" -gt "$SPEC" ]; then
-		echo "FAIL: $max_mapped workers mapped libcupti at once; the cap is $SPEC"
-		status=1
-	fi
-	;;
+*) [ "$max_mapped" -le "$SPEC" ] || fail "$max_mapped workers mapped libcupti at once; the cap is $SPEC" ;;
 esac
+# Without recycling every granted worker is still alive at the last sample,
+# and exactly those map libcupti: the dormant ones never loaded it.
+if [ "$RECYCLE" -eq 0 ] && [ -n "$granted" ]; then
+	[ "${final_mapped:-x}" = "$granted" ] || fail "$final_mapped workers map libcupti but $granted were granted"
+	[ "$max_mapped" -le "${target:-0}" ] || fail "$max_mapped workers mapped libcupti at once; the target is $target"
+fi
+[ "$status" -eq 0 ] && echo "PASS"
 exit $status

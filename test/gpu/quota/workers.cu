@@ -73,21 +73,26 @@ int main(int argc, char **argv) {
         int st;
         pid_t w = wait(&st);
         if (w < 0) {
+            // Only children not yet reaped: a reaped PID may already belong
+            // to an unrelated process.
             if (g_stop && !forwarded) {
-                for (int i = 0; i < n; i++) kill(kids[i], SIGTERM);
+                for (int i = 0; i < n; i++)
+                    if (kids[i] > 0) kill(kids[i], SIGTERM);
                 forwarded = 1;
             }
             continue;
         }
         left--;
         if (!WIFEXITED(st) || WEXITSTATUS(st)) bad++;
-        if (!g_stop && respawn_secs && time(nullptr) < t_end) {
-            int slot = 0;
-            for (int i = 0; i < n; i++) if (kids[i] == w) slot = i;
+        int slot = -1;
+        for (int i = 0; i < n; i++)
+            if (kids[i] == w) slot = i;
+        if (slot >= 0) kids[slot] = 0;   // reaped: no longer ours to signal
+        if (slot >= 0 && !g_stop && respawn_secs && time(nullptr) < t_end) {
             pid_t p = fork();
             if (p == 0) return worker(slot, secs, hold, launches, sleep_us);
             if (p > 0) {
-                for (int i = 0; i < n; i++) if (kids[i] == w) kids[i] = p;
+                kids[slot] = p;
                 left++;
                 printf("respawn %d -> %d\n", w, p); fflush(stdout);
             }

@@ -58,11 +58,12 @@ type grantWatcher interface {
 }
 
 type grantStats struct {
-	requests  uint64 // well-formed requests from an identified peer
-	malformed uint64 // closed without a reply: bad framing
-	dropped   uint64 // closed without a reply: not a live, followed lifetime
-	throttled uint64
-	lastErr   string
+	acceptRetries uint64 // accepts that failed temporarily and were retried
+	requests      uint64 // well-formed requests from an identified peer
+	malformed     uint64 // closed without a reply: bad framing
+	dropped       uint64 // closed without a reply: not a live, followed lifetime
+	throttled     uint64
+	lastErr       string
 }
 
 // grantListener serves the grant endpoint for one shim image.
@@ -77,6 +78,8 @@ type grantListener struct {
 	requireUID *uint32
 	// admit is touched only by the serving goroutine.
 	admit *enrollAdmission
+	// accept is ln.AcceptUnix, replaceable in tests.
+	accept func() (*net.UnixConn, error)
 
 	once sync.Once
 	wg   sync.WaitGroup
@@ -109,16 +112,49 @@ func bindGrantListener(dev, ino uint64, follow FollowSource, ledger *gpuquota.Le
 // construction.
 func (g *grantListener) serve() {
 	g.once.Do(func() {
+		accept := g.accept
+		if accept == nil {
+			accept = g.ln.AcceptUnix
+		}
 		g.wg.Go(func() {
-			for {
-				conn, err := g.ln.AcceptUnix()
-				if err != nil {
-					return
-				}
-				g.handle(conn)
-			}
+			acceptLoop(accept, g.handle, func(err error) {
+				g.note(func(s *grantStats) { s.acceptRetries++ }, "accept: "+err.Error())
+			})
 		})
 	})
+}
+
+// acceptLoop serves connections until the listener closes. A temporary
+// accept failure (out of descriptors or memory, a peer gone before it was
+// accepted) is counted and retried after a short backoff, as net/http does:
+// giving up would leave every later worker waiting out its whole budget
+// inside its own cuInit for the rest of the run. Any other error ends it.
+func acceptLoop(accept func() (*net.UnixConn, error), handle func(*net.UnixConn), retried func(error)) {
+	const first, most = 5 * time.Millisecond, time.Second
+	backoff := first
+	for {
+		conn, err := accept()
+		if err == nil {
+			backoff = first
+			handle(conn)
+			continue
+		}
+		if !temporaryAccept(err) {
+			return
+		}
+		retried(err)
+		time.Sleep(backoff)
+		backoff = min(2*backoff, most)
+	}
+}
+
+func temporaryAccept(err error) bool {
+	for _, e := range []error{unix.EMFILE, unix.ENFILE, unix.ENOBUFS, unix.ENOMEM, unix.ECONNABORTED, unix.EINTR} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *grantListener) address() string {

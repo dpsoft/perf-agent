@@ -354,11 +354,12 @@ func parseMapsRange(field string) (lo, hi uint64, ok bool) {
 
 // enrollStats is the listener's slice of gpuprobe.Stats, under its own lock.
 type enrollStats struct {
-	requests  uint64
-	confirmed uint64
-	refused   uint64
-	throttled uint64
-	failed    uint64
+	acceptRetries uint64 // accepts that failed temporarily and were retried
+	requests      uint64
+	confirmed     uint64
+	refused       uint64
+	throttled     uint64
+	failed        uint64
 	// In quota mode: served clients this collector did not grant, and
 	// unknown lifetimes that proved themselves by enrolling.
 	noncompliant uint64
@@ -403,6 +404,8 @@ type enrollListener struct {
 	// that enrolls is adopted (its CFI is installed, its charge unchanged).
 	quota  *gpuquota.Ledger
 	follow FollowSource
+	// accept is ln.AcceptUnix, replaceable in tests.
+	accept func() (*net.UnixConn, error)
 
 	wg sync.WaitGroup
 
@@ -477,14 +480,17 @@ func (l *enrollListener) start() {
 // else can be half-installed at the time.
 func (l *enrollListener) serve() {
 	defer l.wg.Done()
-	for {
-		conn, err := l.ln.AcceptUnix()
-		if err != nil {
-			// The only expected error is the listener being closed.
-			return
-		}
-		l.handle(conn)
+	accept := l.accept
+	if accept == nil {
+		accept = l.ln.AcceptUnix
 	}
+	// The listener being closed ends it; temporary failures are retried.
+	acceptLoop(accept, l.handle, func(err error) {
+		l.mu.Lock()
+		l.stats.acceptRetries++
+		l.stats.lastErr = "accept: " + err.Error()
+		l.mu.Unlock()
+	})
 }
 
 // handle registers one producer and then releases it. Every early return

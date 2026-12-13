@@ -486,3 +486,42 @@ func TestGrantAddressSpelling(t *testing.T) {
 	require.Equal(t, "@perfagent-gpu-grant.v1.8.2.4242", grantAddressFor(unix.Mkdev(8, 2), 4242))
 	require.Equal(t, "@perfagent-gpu-enroll.v1.8.2.4242", enrollAddressFor(unix.Mkdev(8, 2), 4242))
 }
+
+// flakyAccept fails the first n accepts with err, then accepts for real.
+func flakyAccept(ln *net.UnixListener, n int, err error) func() (*net.UnixConn, error) {
+	var mu sync.Mutex
+	return func() (*net.UnixConn, error) {
+		mu.Lock()
+		if n > 0 {
+			n--
+			mu.Unlock()
+			return nil, &net.OpError{Op: "accept", Net: "unix", Err: os.NewSyscallError("accept4", err)}
+		}
+		mu.Unlock()
+		return ln.AcceptUnix()
+	}
+}
+
+// Running out of descriptors at accept is temporary: the listener backs off
+// and keeps serving, instead of leaving every later worker to time out in
+// its own cuInit for the rest of the run.
+func TestGrantListenerSurvivesAcceptExhaustion(t *testing.T) {
+	r := newGrantRig(t, &followAll{}, gpuquota.Limit{Count: 4}, 16, nil)
+	r.l.accept = flakyAccept(r.l.ln, 3, unix.EMFILE)
+	r.l.serve()
+	c := startGrantClient(t, "ask", r.addr)
+	require.Equal(t, "G", c.reply(t))
+	require.EqualValues(t, 3, r.l.snapshot().acceptRetries)
+}
+
+func TestEnrollListenerSurvivesAcceptExhaustion(t *testing.T) {
+	shim := selfExe(t)
+	reg := testRegistry(t, newFakeRegistrar(), 8)
+	l, err := buildEnrollListener(Config{ShimPath: shim}, reg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.close() })
+	l.accept = flakyAccept(l.ln, 2, unix.ENFILE)
+	l.start()
+	require.Equal(t, byte(enrollReplyOK), dialEnroll(t, shim))
+	require.EqualValues(t, 2, l.snapshot().acceptRetries)
+}

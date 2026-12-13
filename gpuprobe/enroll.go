@@ -151,18 +151,25 @@ type enrollBucket struct {
 }
 
 func newEnrollAdmission(now func() time.Time) *enrollAdmission {
+	return newAdmission(now, enrollUIDBurst, enrollUIDRefill, enrollTotalBurst, enrollTotalRefill)
+}
+
+// newAdmission is a pair of token buckets with the given sizes: per peer uid,
+// and for the listener as a whole. The enroll and grant endpoints each have
+// their own, sized for what they serve.
+func newAdmission(now func() time.Time, uidBurst, uidRefill, totalBurst, totalRefill float64) *enrollAdmission {
 	if now == nil {
 		now = time.Now
 	}
 	return &enrollAdmission{
 		now:      now,
-		total:    enrollTotalBurst,
+		total:    totalBurst,
 		totalAt:  now(),
 		perUID:   map[uint32]*enrollBucket{},
-		burst:    enrollTotalBurst,
-		refill:   enrollTotalRefill,
-		uidBurst: enrollUIDBurst,
-		uidFill:  enrollUIDRefill,
+		burst:    totalBurst,
+		refill:   totalRefill,
+		uidBurst: uidBurst,
+		uidFill:  uidRefill,
 	}
 }
 

@@ -624,3 +624,22 @@ func TestNoncompliantMemoryStaysBoundedUnderChurn(t *testing.T) {
 		t.Fatal("the newest live client was evicted")
 	}
 }
+
+func TestZeroTimeExecsCountedPerLifetime(t *testing.T) {
+	l := New(Limit{Count: 4}, 16)
+	grant(t, l, key(1))
+	grant(t, l, key(2))
+	l.ZeroTimeExec(key(1))
+	l.ZeroTimeExec(key(1))
+	l.ValidExec(key(2))
+	l.ZeroTimeExec(key(99)) // no record: ignored
+	if _, _, z, ok := l.Counters(key(1)); !ok || z != 2 {
+		t.Fatalf("key(1) zero-time = %d %v, want 2", z, ok)
+	}
+	if _, v, z, _ := l.Counters(key(2)); v != 1 || z != 0 {
+		t.Fatalf("key(2) valid=%d zero=%d", v, z)
+	}
+	if _, _, _, ok := l.Counters(key(99)); ok {
+		t.Fatal("a key with no record has counters")
+	}
+}

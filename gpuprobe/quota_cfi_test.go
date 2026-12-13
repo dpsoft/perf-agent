@@ -1,0 +1,186 @@
+package gpuprobe
+
+import (
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
+	"github.com/dpsoft/perf-agent/internal/proctree"
+)
+
+// keyAtGen1 resolves every pid to generation 1, the generation the fake
+// follow sources report.
+func keyAtGen1(pid uint32) (gpuquota.Key, bool) {
+	return gpuquota.Key{TGID: pid, StartNS: 1}, true
+}
+
+func quotaFollower(t *testing.T, f *fakeRegistrar, allowed func(uint32) bool) (*gpuFollower, *pidRegistry) {
+	t.Helper()
+	r := testRegistry(t, f, 8)
+	owners := proctree.NewOwners(func(pid uint32) (proctree.Gen, bool, error) {
+		return proctree.Gen{TGID: pid, StartNS: 1}, true, nil
+	})
+	r.setOwners(owners, func() {})
+	g := &gpuFollower{owners: owners, registry: r, mapsShim: func(uint32) bool { return true }, cfiAllowed: allowed}
+	return g, r
+}
+
+func TestQuotaFollowerSkipsCFIForDormantWorker(t *testing.T) {
+	f := newFakeRegistrar()
+	g, _ := quotaFollower(t, f, func(uint32) bool { return false })
+	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 41, StartNS: 1}}))
+	require.NoError(t, g.Exec(proctree.Member{Gen: proctree.Gen{TGID: 41, StartNS: 1}}))
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, f.registeredPIDs(), "a dormant worker got GPU CFI")
+}
+
+func TestQuotaFollowerRegistersGrantedWorker(t *testing.T) {
+	f := newFakeRegistrar()
+	g, r := quotaFollower(t, f, func(pid uint32) bool { return pid == 42 })
+	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 42, StartNS: 1}}))
+	eventuallyReady(t, r, 42)
+	assert.Equal(t, []uint32{42}, f.registeredPIDs())
+}
+
+func TestNoQuotaFollowerUnchanged(t *testing.T) {
+	f := newFakeRegistrar()
+	g, r := quotaFollower(t, f, nil)
+	require.NoError(t, g.Added(proctree.Member{Gen: proctree.Gen{TGID: 43, StartNS: 1}}))
+	eventuallyReady(t, r, 43)
+	assert.Equal(t, []uint32{43}, f.registeredPIDs())
+}
+
+// quotaEnroll is an enroll listener in quota mode whose only peer is this
+// test process.
+func quotaEnroll(t *testing.T, ledger *gpuquota.Ledger) (*enrollListener, string) {
+	t.Helper()
+	shim := selfExe(t)
+	r := testRegistry(t, newFakeRegistrar(), 8)
+	l, err := buildEnrollListener(Config{ShimPath: shim, PID: os.Getpid() + 1, Follow: newFakeFollow(uint32(os.Getpid()))}, r)
+	require.NoError(t, err)
+	l.quota, l.keyOf = ledger, keyAtGen1
+	l.start()
+	t.Cleanup(func() { _ = l.close() })
+	return l, shim
+}
+
+func TestEnrollNoncompliantServedAndCounted(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	l, shim := quotaEnroll(t, ledger)
+	assert.Equal(t, byte(enrollReplyOK), dialEnroll(t, shim), "a noncompliant client is served as today")
+	assert.EqualValues(t, 1, l.snapshot().noncompliant)
+	s := ledger.Snapshot(time.Now(), time.Minute)
+	assert.EqualValues(t, 1, s.Noncompliant)
+	assert.Zero(t, s.Live, "a noncompliant client never becomes a candidate")
+	assert.True(t, ledger.CFIAllowed(gpuquota.Key{TGID: uint32(os.Getpid()), StartNS: 1}))
+}
+
+func TestEnrollAdoptsUnknown(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	self := gpuquota.Key{TGID: uint32(os.Getpid()), StartNS: 1}
+	require.NoError(t, ledger.Bootstrap(self, true))
+	require.False(t, ledger.CFIAllowed(self))
+	l, shim := quotaEnroll(t, ledger)
+	assert.Equal(t, byte(enrollReplyOK), dialEnroll(t, shim))
+	assert.EqualValues(t, 1, l.snapshot().adopted)
+	assert.True(t, ledger.CFIAllowed(self), "an authenticated enroll adopts the unknown")
+	assert.Equal(t, 1, ledger.Snapshot(time.Now(), time.Minute).Charged, "adoption keeps the one charge")
+}
+
+func TestForkedChildOfGrantedWorkerIsNotChargedAtEnroll(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 1}, 16)
+	parent := gpuquota.Key{TGID: uint32(os.Getpid()) + 1000, StartNS: 1}
+	require.Equal(t, gpuquota.StepReserved, ledger.Begin(parent).Kind)
+	require.Equal(t, byte('G'), ledger.Attach(parent, true).Reply)
+	_, shim := quotaEnroll(t, ledger)
+	// This process plays the child: it inherited CUPTI state, never asked.
+	assert.Equal(t, byte(enrollReplyOK), dialEnroll(t, shim))
+	s := ledger.Snapshot(time.Now(), time.Minute)
+	assert.Equal(t, 1, s.Charged)
+	assert.Equal(t, 1, s.Live)
+	assert.EqualValues(t, 1, s.Noncompliant)
+}
+
+// quotaConsumer is a consumer in quota mode with a fake registrar.
+func quotaConsumer(t *testing.T, ledger *gpuquota.Ledger) (*Consumer, *fakeRegistrar) {
+	t.Helper()
+	c, _, _ := stackConsumer(t, &recordingSink{}, Config{})
+	f := newFakeRegistrar()
+	c.unwind = testRegistry(t, f, 8)
+	if ledger != nil {
+		c.quota = &quotaHooks{ledger: ledger, keyOf: keyAtGen1}
+	}
+	return c, f
+}
+
+func nameBatchFrom(pid uint32) []byte {
+	b := kernelNameBatch(0xAB, "k", false)
+	putU32(b[16:], pid)
+	return b
+}
+
+func TestUnadoptedUnknownFirstBatchQueuesNoCFI(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	k := gpuquota.Key{TGID: 777, StartNS: 1}
+	require.NoError(t, ledger.Bootstrap(k, true))
+	c, f := quotaConsumer(t, ledger)
+
+	apply(t, c, launchBatchWith(777, 1))
+	apply(t, c, nameBatchFrom(777))
+	apply(t, c, execBatchWith(777, 0, 2)) // start 0: zero-time
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, f.registeredPIDs(), "an unadopted unknown got GPU CFI from its first batches")
+	_, _, tracked := entryOf(c.unwind, 777)
+	assert.False(t, tracked, "the registry queued work for an unadopted unknown")
+
+	apply(t, c, execBatchWith(777, 1000, 3)) // a valid execution adopts it
+	eventuallyReady(t, c.unwind, 777)
+	apply(t, c, launchBatchWith(777, 4))
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, []uint32{777}, f.registeredPIDs(), "registered exactly once after adoption")
+	assert.True(t, ledger.CFIAllowed(k))
+}
+
+func TestValidExecAdoptsUnknownAndInstallsCFI(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	require.NoError(t, ledger.Bootstrap(gpuquota.Key{TGID: 778, StartNS: 1}, true))
+	c, f := quotaConsumer(t, ledger)
+	apply(t, c, execBatchWith(778, 1000, 1))
+	eventuallyReady(t, c.unwind, 778)
+	assert.Equal(t, []uint32{778}, f.registeredPIDs())
+}
+
+func TestQuotaDormantWorkerBatchesQueueNoCFI(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	c, f := quotaConsumer(t, ledger)
+	apply(t, c, launchBatchWith(779, 1)) // no record at all
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, f.registeredPIDs())
+}
+
+func TestNoQuotaFirstBatchStillRegisters(t *testing.T) {
+	c, f := quotaConsumer(t, nil)
+	apply(t, c, nameBatchFrom(780))
+	eventuallyReady(t, c.unwind, 780)
+	assert.Equal(t, []uint32{780}, f.registeredPIDs())
+}
+
+func TestZeroTimeExecsCountedPerLifetimeFromBatches(t *testing.T) {
+	ledger := gpuquota.New(gpuquota.Limit{Count: 4}, 16)
+	k := gpuquota.Key{TGID: 781, StartNS: 1}
+	require.Equal(t, gpuquota.StepReserved, ledger.Begin(k).Kind)
+	require.Equal(t, byte('G'), ledger.Attach(k, true).Reply)
+	c, _ := quotaConsumer(t, ledger)
+	apply(t, c, launchBatchWith(781, 1, 2))
+	apply(t, c, execBatchWith(781, 0, 3))    // start 0
+	apply(t, c, execBatchWith(781, 5000, 4)) // valid
+	launches, valid, zero, ok := ledger.Counters(k)
+	require.True(t, ok)
+	assert.EqualValues(t, 1, launches, "one launch batch")
+	assert.EqualValues(t, 1, valid)
+	assert.EqualValues(t, 1, zero)
+}

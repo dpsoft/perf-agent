@@ -142,6 +142,7 @@ type record struct {
 	firstLaunch time.Time
 	validExecs  uint64
 	lastValid   time.Time
+	zeroTime    uint64 // executions whose start or end timestamp was zero
 }
 
 // permitted: this agent granted the lifetime, or it is an unknown that has
@@ -443,6 +444,28 @@ func (l *Ledger) validExecAt(k Key, now time.Time) {
 	if r.state.unknownFamily() {
 		l.adoptLocked(r)
 	}
+}
+
+// ZeroTimeExec records an execution attributed to k whose start or end
+// timestamp was zero: produced, but not usable as timing.
+func (l *Ledger) ZeroTimeExec(k Key) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r, ok := l.recs[k]; ok && !r.pending {
+		r.zeroTime++
+	}
+}
+
+// Counters are k's observed launches, valid executions and zero-time
+// executions; ok is false when the ledger holds no candidate for k.
+func (l *Ledger) Counters(k Key) (launches, valid, zeroTime uint64, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, found := l.recs[k]
+	if !found || r.pending {
+		return 0, 0, 0, false
+	}
+	return r.launches, r.validExecs, r.zeroTime, true
 }
 
 // LaunchSeen records a kernel launch attributed to k, for health.

@@ -531,6 +531,9 @@ type Stats struct {
 	// NotFollowed counts batches the program refused because their process
 	// is not in the followed set (follow mode only).
 	NotFollowed uint64
+	// QuotaKeyMisses counts batches in quota mode whose process had no
+	// followed lifetime to account them to; they get no GPU CFI.
+	QuotaKeyMisses uint64
 	// SequenceGaps counts batch-sequence positions that never arrived, per
 	// (kind, pid) stream. Producer threads take sequence numbers before they
 	// emit, so batches arrive out of order; a position is counted only once a
@@ -1652,6 +1655,9 @@ type Consumer struct {
 	// It has its own lock and is safe to use under c.mu; none of the methods
 	// c.mu-holding code calls does I/O or blocks. See pidRegistry.
 	unwind *pidRegistry
+	// quota is set in quota mode only (see quotaHooks); nil leaves every
+	// path exactly as it is without a quota.
+	quota *quotaHooks
 	// enroll serves the startup rendezvous that makes those tables exist
 	// before the first probe fires. Nil when the address could not be bound,
 	// which is not fatal: producers then register lazily on their first
@@ -2325,7 +2331,15 @@ func (c *Consumer) applyBatch(b batch) {
 	//
 	// O(1) and non-blocking; the compiling happens on the registry's own
 	// goroutine, never on this one. See pidRegistry.
-	c.unwind.note(b.PID)
+	//
+	// In quota mode first sight is not enough: only a lifetime this
+	// collector granted, an adopted unknown, or a served noncompliant client
+	// gets GPU CFI, and a valid execution may adopt an unknown first.
+	if c.quota == nil {
+		c.unwind.note(b.PID)
+	} else if c.quota.observeLocked(&c.stats, b) {
+		c.unwind.note(b.PID)
+	}
 
 	// A held launch is only ever waiting for a sampled record, and the
 	// sampled record it is waiting for would be the very next thing off the

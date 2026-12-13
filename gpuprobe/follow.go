@@ -75,6 +75,15 @@ type gpuFollower struct {
 	owners   *proctree.Owners
 	registry *pidRegistry
 	mapsShim func(pid uint32) bool
+	// cfiAllowed, set only in quota mode, says whether a PID may get GPU CFI
+	// (a lifetime this collector granted, or an adopted one). Nil means
+	// always, which is every run without a quota.
+	cfiAllowed func(pid uint32) bool
+}
+
+// wantsCFI reports whether pid's GPU CFI is registered on a lifecycle event.
+func (f *gpuFollower) wantsCFI(pid uint32) bool {
+	return f.mapsShim(pid) && (f.cfiAllowed == nil || f.cfiAllowed(pid))
 }
 
 func newGPUFollower(owners *proctree.Owners, registry *pidRegistry, shims []ShimFile) *gpuFollower {
@@ -100,7 +109,7 @@ func (f *gpuFollower) Added(m proctree.Member) error {
 	if res == proctree.AdoptStale {
 		return nil
 	}
-	if f.mapsShim(m.TGID) {
+	if f.wantsCFI(m.TGID) {
 		f.registry.note(m.TGID)
 	}
 	return nil
@@ -113,7 +122,7 @@ func (f *gpuFollower) Exec(m proctree.Member) error {
 	if err != nil || !ok {
 		return err
 	}
-	if f.mapsShim(m.TGID) {
+	if f.wantsCFI(m.TGID) {
 		f.registry.note(m.TGID)
 	}
 	return nil

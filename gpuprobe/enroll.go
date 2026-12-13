@@ -14,6 +14,8 @@ import (
 
 	"golang.org/x/sys/unix"
 	"kernel.org/pub/linux/libs/security/libcap/cap"
+
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 )
 
 // The consumer half of the startup rendezvous. shim/core/enroll.h is the
@@ -355,7 +357,11 @@ type enrollStats struct {
 	refused   uint64
 	throttled uint64
 	failed    uint64
-	lastErr   string
+	// In quota mode: served clients this collector did not grant, and
+	// unknown lifetimes that proved themselves by enrolling.
+	noncompliant uint64
+	adopted      uint64
+	lastErr      string
 }
 
 // enrollListener serves the producer-side rendezvous for one consumer.
@@ -387,6 +393,13 @@ type enrollListener struct {
 	// admit bounds how fast one peer uid, and the listener as a whole, may
 	// spend the single serving goroutine. Touched only from serve().
 	admit *enrollAdmission
+
+	// quota and keyOf are set in quota mode only. Every client is still
+	// served as today; the ledger records how it relates to the grants, and
+	// an unknown lifetime that enrolls is adopted (its CFI is installed, its
+	// charge unchanged).
+	quota *gpuquota.Ledger
+	keyOf func(pid uint32) (gpuquota.Key, bool)
 
 	wg sync.WaitGroup
 
@@ -516,6 +529,21 @@ func (l *enrollListener) handle(conn *net.UnixConn) {
 		l.refuse(conn, fmt.Sprintf("pid %d (uid %d) does not map the shim (dev %d:%d ino %d)",
 			pid, uid, unix.Major(l.dev), unix.Minor(l.dev), l.ino))
 		return
+	}
+
+	if l.quota != nil {
+		if k, ok := l.keyOf(pid); ok {
+			switch l.quota.Enroll(k) {
+			case gpuquota.EnrollNoncompliant:
+				l.mu.Lock()
+				l.stats.noncompliant++
+				l.mu.Unlock()
+			case gpuquota.EnrollAdopted:
+				l.mu.Lock()
+				l.stats.adopted++
+				l.mu.Unlock()
+			}
+		}
 	}
 
 	l.mu.Lock()

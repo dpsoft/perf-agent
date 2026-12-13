@@ -15,6 +15,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
+	"github.com/dpsoft/perf-agent/unwind/interp"
 	"github.com/dpsoft/perf-agent/unwind/procmap"
 )
 
@@ -302,7 +303,7 @@ func FindInterpreter(pid uint32) (path string, v Version, err error) {
 // loop tries threads until one has a state; only refusals that are the same
 // for every thread (wrong version, free-threaded build, unsupported
 // architecture) stop it early.
-func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps) (Result, error) {
+func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps, fence interp.Fence) (Result, error) {
 	if err := RequireGlibc(pid); err != nil {
 		v, _ := DetectFromSoname(libPath)
 		return refuseWith(v, err), nil
@@ -348,7 +349,7 @@ func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps) (Resu
 			break
 		}
 		tried++
-		res, err := Attach(pid, libPath, code, m, NewProcReader(int(pid), tid))
+		res, err := Attach(pid, libPath, code, m, NewProcReader(int(pid), tid), fence)
 		if err != nil {
 			return res, err
 		}
@@ -438,7 +439,7 @@ const (
 // Returns found == false, with no error, for a process that maps no CPython
 // image at all -- which is nearly every process on a machine, and is not
 // worth an error value.
-func EnrollTarget(pid uint32, m *BPFMaps) (libPath string, found bool, res Result, err error) {
+func EnrollTarget(pid uint32, m *BPFMaps, fence interp.Fence) (libPath string, found bool, res Result, err error) {
 	interps, ferr := FindInterpreters(pid)
 	if ferr != nil {
 		if errors.Is(ferr, ErrNoInterpreterMapped) {
@@ -458,7 +459,7 @@ func EnrollTarget(pid uint32, m *BPFMaps) (libPath string, found bool, res Resul
 			lastPath, lastRes = in.Path, refuseWith(in.Version, terr)
 			continue
 		}
-		r, aerr := AttachProcess(pid, in.Path, tableID, m)
+		r, aerr := AttachProcess(pid, in.Path, tableID, m, fence)
 		if aerr != nil {
 			lastPath, lastRes = in.Path, r
 			continue

@@ -63,9 +63,12 @@ func FrameName(codeObject uint64) string {
 // One instance per driver session: it owns BPF maps (py_procs and the counter
 // array live in the object loaded for that driver), so two profilers running
 // at once get two.
-func Module() interp.Module { return &module{} }
+func Module() interp.Module {
+	return &module{owner: resolverOwner(nextResolverOwner.Add(1))}
+}
 
 type module struct {
+	owner resolverOwner // this instance's entries in the resolver registry
 	maps  *BPFMaps
 	walkC *ebpf.Map
 }
@@ -115,11 +118,10 @@ func (m *module) Bind(coll *ebpf.Collection) error {
 // install no claim, because a claim with no py_procs record behind it costs a
 // dispatch per sample to be told nothing.
 func (m *module) Enroll(pid uint32, fence interp.Fence) (interp.Range, bool, error) {
-	_ = fence // threaded through to the py_procs write and the resolver install separately
 	if m.maps == nil || m.maps.PyProcs == nil {
 		return interp.Range{}, false, fmt.Errorf("pyunwind: module not bound")
 	}
-	libPath, found, res, err := EnrollTarget(pid, m.maps)
+	libPath, found, res, err := EnrollTarget(pid, m.maps, fence)
 	switch {
 	case !found && err == nil:
 		// The overwhelmingly common case: not a Python process. No line.
@@ -127,6 +129,11 @@ func (m *module) Enroll(pid uint32, fence interp.Fence) (interp.Range, bool, err
 	case err != nil:
 		return interp.Range{}, true, fmt.Errorf("%s: %w", libPath, err)
 	case res.Refused != "":
+		if errors.Is(res.Reason, interp.ErrStale) {
+			// The process changed owner while it was being enrolled; its new
+			// owner enrols it. Not a refusal, so not logged as one.
+			return interp.Range{}, true, interp.ErrStale
+		}
 		if errors.Is(res.Reason, ErrNoThreadHasState) {
 			// Not a verdict on the process, a verdict on the moment: no
 			// thread we may stop holds a PyThreadState YET. The caller
@@ -173,7 +180,14 @@ func (m *module) Enroll(pid uint32, fence interp.Fence) (interp.Range, bool, err
 	// cannot be read at all.
 	if off, terr := TableFor(res.Version); terr == nil {
 		if r := NewResolver(int(pid), off.Code); r != nil {
-			InstallResolver(pid, r)
+			// The second per-PID publication, behind the same fence: if the
+			// owner changed since py_procs was written, the detach of that
+			// transition already removed the row, and this must not leave a
+			// resolver behind for the old owner.
+			ran, _ := fence(func() error { installResolverFor(m.owner, pid, r); return nil })
+			if !ran {
+				return interp.Range{}, true, interp.ErrStale
+			}
 		} else {
 			log.Printf("python frames: pid %d: CPython %s has no measured code-object "+
 				"offsets in this build; frames stay python:0x…", pid, res.Version)
@@ -185,7 +199,7 @@ func (m *module) Enroll(pid uint32, fence interp.Fence) (interp.Range, bool, err
 }
 
 func (m *module) Detach(pid uint32) error {
-	RemoveResolver(pid)
+	removeResolverFor(m.owner, pid)
 	return DetachProcess(pid, m.maps)
 }
 
@@ -218,7 +232,10 @@ func (m *module) Counters(enrolled bool) string {
 		c.OwnerImplausible, c.ChainTruncated, c.PushRefused, c.NoneExecutable, c.ChainAbandoned)
 }
 
+// Close drops every resolver this instance installed; other instances'
+// entries for the same processes stay.
 func (m *module) Close() error {
+	removeAllResolversOf(m.owner)
 	m.maps = nil
 	m.walkC = nil
 	return nil

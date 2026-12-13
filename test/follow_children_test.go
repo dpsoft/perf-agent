@@ -37,10 +37,14 @@ type followOpts struct {
 	before        func(t *testing.T) // runs once the workers exist
 }
 
+// followReady is what the agent logs once every profiler is built and the
+// tracker is running: a process created after it is created after attach.
+const followReady = "follow: delivering process lifecycle events to the profilers"
+
 // runFollow starts workers.py, waits for its four workers, then runs the
 // agent on the root. It creates the ready file (which starts the late worker)
-// only once the agent has logged its bootstrap, so that worker is created
-// after the agent attached.
+// only once the agent has logged followReady, so that worker is created after
+// every profiler attached and the tracker started delivering.
 func runFollow(t *testing.T, o followOpts) followRun {
 	t.Helper()
 	agentPath := getAgentPath(t)
@@ -56,13 +60,13 @@ func runFollow(t *testing.T, o followOpts) followRun {
 	wl.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	require.NoError(t, wl.Start())
 	pgid := wl.Process.Pid
+	// Every process the workload starts, including workers that outlive
+	// the root and exec the rust workload, inherits this process group, so
+	// killing the group is enough. Never signal manifest PIDs: they may have
+	// been reaped and reused.
 	t.Cleanup(func() {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		_ = wl.Wait()
-		// Workers that outlived the root were reparented; kill them by pid.
-		for pid := range readManifest(t, manifest) {
-			_ = syscall.Kill(int(pid), syscall.SIGKILL)
-		}
 	})
 	require.Eventually(t, func() bool {
 		n := 0
@@ -95,17 +99,19 @@ func runFollow(t *testing.T, o followOpts) followRun {
 
 	var out strings.Builder
 	var wg sync.WaitGroup
+	var readySeen bool
 	wg.Go(func() {
 		sc := bufio.NewScanner(pr)
 		created := false
 		for sc.Scan() {
 			line := sc.Text()
 			out.WriteString(line + "\n")
-			if !created && strings.Contains(line, "follow: bootstrap done") {
+			if !created && strings.Contains(line, followReady) {
 				_ = os.WriteFile(ready, nil, 0o644)
 				created = true
 			}
 		}
+		readySeen = created
 	})
 	err := agent.Wait()
 	_ = pw.Close()
@@ -114,6 +120,9 @@ func runFollow(t *testing.T, o followOpts) followRun {
 		_ = os.WriteFile(ready, nil, 0o644)
 	}
 	run.out = out.String()
+	if o.follow && !readySeen {
+		t.Fatalf("the agent never logged %q, so the late worker was not started after attach:\n%s", followReady, run.out)
+	}
 	if ee, ok := err.(*exec.ExitError); ok {
 		run.exitCode = ee.ExitCode()
 	} else {

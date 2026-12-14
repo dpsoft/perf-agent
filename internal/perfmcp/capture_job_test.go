@@ -1341,11 +1341,14 @@ func TestTheSlotIsFreeWhenAJobLooksEnded(t *testing.T) {
 	for _, mode := range []capturetest.FakeMode{capturetest.FakeNormal, capturetest.FakeExit2} {
 		t.Run(string(mode), func(t *testing.T) {
 			e := newJobEnv(t, jobOpts{fake: capturetest.FakeOptions{Mode: mode}})
+			// The job is held before perf-agent starts until the registry is
+			// locked: an exit-2 perf-agent ends at once, and a job that ended
+			// first would release its slot before the lock is taken.
+			g := e.faults.block(t, faultAfterStaging)
 			j := e.start(e.request(300 * time.Millisecond))
-			if !eventuallyTrue(30*time.Second, func() bool { return j.view().Status == string(jobRunning) }) {
-				t.Fatalf("never running: %+v", j.view())
-			}
+			g.reached(t)
 			e.s.registry.mu.Lock()
+			g.open()
 			v := j.wait(t.Context(), 2*time.Second)
 			e.s.registry.mu.Unlock()
 			if ended(v) {

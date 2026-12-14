@@ -134,3 +134,6 @@ go.work.sum
 
 # Local design specs and plans; public design detail goes to issues
 docs/superpowers/
+
+# Scratch directories internal/capture tests create beside the package.
+.verify-test-*

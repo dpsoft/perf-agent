@@ -59,6 +59,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart, and the follow report adds a `gpu_workers:` line and per-worker
   health. Needs `--follow-children --gpu` and Linux 6.5 or newer.
 
+### Fixed
+
+- `gpu-cuda-profile` (agent, `-discover` and collector modes) drains its
+  timeline as soon as a ring passes half full, not only on the
+  `-drain-every` ticker, and keeps draining while it waits for the last
+  records at shutdown. Before, more than about 33k kernel completions per
+  second across the profiled processes evicted executions and their GPU time
+  was missing from the profile. On an RTX 3090 with 16 processes at about
+  4000 launches/s each, evicted executions went from 58,468 to 0; with 64,
+  from 462,768 to 3,107.
+
 ## [1.5.3] - 2026-11-15
 
 A fix release that adds support for Linux 7.1 and later. The kernel floor is

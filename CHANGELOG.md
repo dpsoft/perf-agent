@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-14
+
+A feature release. perf-agent can follow a process tree (`--follow-children`)
+and cap how many of its workers activate GPU profiling
+(`--gpu-max-workers`). `perf-agent-mcp`, a new MCP server, lets an AI agent
+read profiles and run a capture, change, re-capture loop. `gpu-cuda-profile`
+no longer loses GPU time at high kernel rates. The kernel floor is unchanged:
+Linux 6.2 and later (6.5 for `--gpu-max-workers`).
+
 ### Added
 
 - `--follow-children` (library: `perfagent.WithFollowChildren()`) profiles
@@ -68,7 +77,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second across the profiled processes evicted executions and their GPU time
   was missing from the profile. On an RTX 3090 with 16 processes at about
   4000 launches/s each, evicted executions went from 58,468 to 0; with 64,
-  from 462,768 to 3,107.
+  from 462,768 to 0 in 9 of 10 runs
+  ([#288](https://github.com/dpsoft/perf-agent/pull/288)).
+- In a fused flame graph (`cmd/flamegraph -fuse`), the tooltip of every CPU
+  frame and of the `all` root said its width was GPU time launched from that
+  call path. Each fused root now says what its own width measures; CPU-only
+  and GPU-only pages are unchanged
+  ([#270](https://github.com/dpsoft/perf-agent/pull/270)).
+
+### Internal
+
+- A TLA+ model of the GPU worker grant protocol, checked by `make tla` and in
+  CI ([#278](https://github.com/dpsoft/perf-agent/pull/278)).
+- Tests that failed intermittently on shared CI runners now measure what they
+  claim without depending on timing
+  ([#284](https://github.com/dpsoft/perf-agent/pull/284),
+  [#285](https://github.com/dpsoft/perf-agent/pull/285),
+  [#287](https://github.com/dpsoft/perf-agent/pull/287)).
 
 ## [1.5.3] - 2026-11-15
 
@@ -744,7 +769,8 @@ interpreter — neither of which modifies the application being measured.
 
 - PGO examples: `create_llvm_prof` + rustc invocations so the cycle works end-to-end ([#18](https://github.com/dpsoft/perf-agent/pull/18)).
 
-[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.5.3...HEAD
+[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/dpsoft/perf-agent/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/dpsoft/perf-agent/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/dpsoft/perf-agent/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/dpsoft/perf-agent/compare/v1.5.0...v1.5.1

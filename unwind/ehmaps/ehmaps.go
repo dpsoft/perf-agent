@@ -120,6 +120,10 @@ const MaxSearchableRows = 1 << binarySearchMaxIters
 // an operator can see rather than one they cannot.
 var ErrTableTooLarge = errors.New("ehmaps: table larger than the walker's binary search can reach")
 
+// ErrMissingMap reports a populate call without the outer or length map it
+// writes into.
+var ErrMissingMap = errors.New("ehmaps: missing outer or length map")
+
 // bitsNeeded is ceil(log2(n)): how many halvings a binary search over n rows
 // needs in the worst case.
 func bitsNeeded(n int) int {
@@ -152,6 +156,9 @@ func PopulateCFI(args PopulateCFIArgs) error {
 		return fmt.Errorf("%w: %d CFI rows for table %#x needs %d search iterations, the walker has %d",
 			ErrTableTooLarge, len(args.Entries), args.TableID,
 			bitsNeeded(len(args.Entries)), binarySearchMaxIters)
+	}
+	if args.OuterMap == nil || args.LengthMap == nil {
+		return fmt.Errorf("%w: PopulateCFI for table %#x", ErrMissingMap, args.TableID)
 	}
 	spec := &ebpf.MapSpec{
 		Type:       ebpf.Array,

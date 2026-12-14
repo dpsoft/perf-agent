@@ -27,6 +27,22 @@ func heapGrowth[T any](build func() T) (T, int64) {
 	return v, int64(after.HeapAlloc) - int64(before.HeapAlloc)
 }
 
+// heapGrowthEach builds copies values, keeps them all alive, and returns the
+// first with the heap growth per copy. A value of a few hundred bytes is
+// below the noise of HeapAlloc, where another allocation in the window can
+// make the growth of one copy negative; many copies make that noise a
+// fraction of a byte each.
+func heapGrowthEach[T any](copies int, build func() T) (T, int64) {
+	vs, held := heapGrowth(func() []T {
+		vs := make([]T, copies)
+		for i := range vs {
+			vs[i] = build()
+		}
+		return vs
+	})
+	return vs[0], held / int64(copies)
+}
+
 func TestRetainedEstimatesTrackTheHeap(t *testing.T) {
 	if testing.Short() {
 		t.Skip("loads a 100k-sample profile")
@@ -165,21 +181,24 @@ func TestDiffRetainedEstimatesTrackTheHeap(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		base, new []byte
+		// copies is how many of each value are measured together, so the
+		// small fixtures rise above the heap's noise.
+		copies int
 	}{
-		{"wide 100k samples against itself", pmfixture.Wide(100_000), pmfixture.Wide(100_000)},
-		{"Deep(5000) vs DeepNew(5000)", pmfixture.Deep(5000), pmfixture.DeepNew(5000)},
-		{"CPUBasic vs CPUBasicNew", pmfixture.CPUBasic(), pmfixture.CPUBasicNew()},
+		{"wide 100k samples against itself", pmfixture.Wide(100_000), pmfixture.Wide(100_000), 1},
+		{"Deep(5000) vs DeepNew(5000)", pmfixture.Deep(5000), pmfixture.DeepNew(5000), 1},
+		{"CPUBasic vs CPUBasicNew", pmfixture.CPUBasic(), pmfixture.CPUBasicNew(), 256},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bv, nv := viewOf(t, tc.base), viewOf(t, tc.new)
-			d, heldD := heapGrowth(func() *Diff {
+			d, heldD := heapGrowthEach(tc.copies, func() *Diff {
 				d, err := Compare(bv, nv, WorkCounts{Base: 3, New: 4})
 				if err != nil {
 					t.Fatal(err)
 				}
 				return d
 			})
-			ix, heldI := heapGrowth(func() *DiffIndex { return NewDiffIndex(d) })
+			ix, heldI := heapGrowthEach(tc.copies, func() *DiffIndex { return NewDiffIndex(d) })
 			runtime.KeepAlive(bv)
 			runtime.KeepAlive(nv)
 			for _, c := range []struct {

@@ -258,7 +258,10 @@ func cleanNext(t *testing.T, text string, w wireError) {
 // agent's words: the refusals of each tool's arguments, unknown ids, and
 // a cancel of what is no job of this server.
 func TestEverySynchronousCaptureErrorHasANext(t *testing.T) {
-	_, c := newCapEnv(t, jobOpts{})
+	e, c := newCapEnv(t, jobOpts{})
+	// Until the start-up recovery has run, an unknown capture id answers
+	// loading, not unknown_capture: it may be a capture a dead server left.
+	e.waitRecovered()
 	for _, tc := range []struct {
 		tool string
 		args map[string]any

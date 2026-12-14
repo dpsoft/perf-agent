@@ -119,6 +119,17 @@ type jobEnv struct {
 	groups   []int
 }
 
+// waitRecovered waits for the server's start-up pass, which runs in the
+// background: until it is over, an unknown capture id answers loading.
+func (e *jobEnv) waitRecovered() {
+	e.t.Helper()
+	select {
+	case <-e.s.startPassDone:
+	case <-time.After(30 * time.Second):
+		e.t.Fatal("the start-up pass never ran")
+	}
+}
+
 // newJobEnv starts a capture-enabled server over the fake perf-agent. At
 // cleanup it closes the server and fails the test for any process group
 // of a fake it ran, or any launched workload, still alive.

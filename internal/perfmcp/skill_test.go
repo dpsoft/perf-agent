@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dpsoft/perf-agent/internal/capture"
 	"github.com/dpsoft/perf-agent/internal/explain"
 )
 
@@ -19,17 +20,33 @@ var skillArgs = []string{
 	"next_cursor", "cursor", "attempt", "out", "ok", "zero", "unavailable",
 	"denominator", "unit", "value", "metric", "scope", "node", "facts",
 	"view_total", "source_unverified", "unsampled_portion", "base_handle", "base_view", "new_handle", "new_view",
-	"view_scope",
+	"view_scope", "id", "publication",
+	// The capture loop's arguments, result fields and values; its failure
+	// codes are capture.DefaultRetryable's.
+	"command", "pid", "series", "label", "keep", "job", "timeout", "compare_with", "compare", "next",
+	"error", "code", "retryable", "retry_after", "recompute", "handles", "reopen",
+	"comparability", "status", "done", "interrupted", "derived", "capture_id",
+	"sample_rate", "start_time", "perf_agent_exit",
 }
 
-// explainCodes reads the failure codes declared in internal/explain.
+// captureCodes are the capture failure codes, which the skill may cite.
+func captureCodes() []string {
+	var codes []string
+	for c := range capture.DefaultRetryable {
+		codes = append(codes, string(c))
+	}
+	return codes
+}
+
+// explainCodes reads the failure and notice codes declared in
+// internal/explain.
 func explainCodes(t *testing.T) []string {
 	t.Helper()
 	files, err := filepath.Glob("../explain/*.go")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no explain sources: %v", err)
 	}
-	re := regexp.MustCompile(`Code\s+= "([a-z_]+)"`)
+	re := regexp.MustCompile(`(?:Code\s+|Notice[A-Za-z]+\s+)= "([a-z_]+)"`)
 	var codes []string
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
@@ -68,7 +85,7 @@ func TestSkillNamesExistInTheServer(t *testing.T) {
 		tools = append(tools, tl.Name)
 	}
 	metrics := explain.Metrics()
-	codes := explainCodes(t)
+	codes := append(explainCodes(t), captureCodes()...)
 
 	cited := map[string]bool{}
 	for _, m := range regexp.MustCompile("`([a-z][a-z_]*)`").FindAllStringSubmatch(skill, -1) {
@@ -78,7 +95,7 @@ func TestSkillNamesExistInTheServer(t *testing.T) {
 		known := slices.Contains(tools, word) || slices.Contains(metrics, word) ||
 			slices.Contains(codes, word) || slices.Contains(skillArgs, word)
 		if !known {
-			t.Errorf("the skill cites `%s`, which is no tool, metric, failure code or known argument", word)
+			t.Errorf("the skill cites `%s`, which is no tool, metric, failure, notice or capture code or known argument", word)
 		}
 	}
 
@@ -97,7 +114,10 @@ func TestSkillNamesExistInTheServer(t *testing.T) {
 	}
 
 	// The rules agents most often get wrong are stated as the guide states them.
-	for _, rule := range []string{"Only node facts are claimable", "Never just copy the engine's value", "`facts` under `view_scope`"} {
+	for _, rule := range []string{
+		"Only node facts are claimable", "Never just copy the engine's value", "`facts` under `view_scope`",
+		"`comparability`", "`closing`", "`stuck_child`",
+	} {
 		if !strings.Contains(skill, rule) {
 			t.Errorf("the skill does not say %q", rule)
 		}

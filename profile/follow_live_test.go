@@ -57,27 +57,41 @@ func TestFPFollowSamplesCarryUserStacks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	want := fmt.Sprint(spin.Process.Pid)
-	labelled, withUser := 0, 0
+	if err := checkFollowedUserStacks(p, fmt.Sprint(spin.Process.Pid)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkFollowedUserStacks requires the CPU samples labelled with pid to
+// have a user location, by weight: samples are aggregated per stack, so a
+// row's value, not the row, is what counts. Some weight must carry a user
+// stack, and at most one tick (the profile's period) or 2% of the pid's
+// weight may lack one. A tick taken while the child is in its fork or exec
+// path can have no usable user stack; the spin loop itself runs in user mode.
+func checkFollowedUserStacks(p *gpprof.Profile, pid string) error {
+	var total, withUser int64
 	for _, s := range p.Sample {
-		if len(s.Label["pid"]) == 0 || s.Label["pid"][0] != want {
+		if len(s.Label["pid"]) == 0 || s.Label["pid"][0] != pid {
 			continue
 		}
-		labelled++
-		if s.Label["comm"][0] == "" {
-			t.Fatal("a followed sample has no comm label")
+		if len(s.Label["comm"]) == 0 || s.Label["comm"][0] == "" {
+			return fmt.Errorf("a followed sample has no comm label")
 		}
+		total += s.Value[0]
 		for _, loc := range s.Location {
 			if loc.Address != 0 && loc.Address < 0xffff800000000000 {
-				withUser++
+				withUser += s.Value[0]
 				break
 			}
 		}
 	}
-	if labelled == 0 {
-		t.Fatalf("no sample labelled pid=%s among %d samples", want, len(p.Sample))
+	switch missing := total - withUser; {
+	case total == 0:
+		return fmt.Errorf("no sample labelled pid=%s among %d samples", pid, len(p.Sample))
+	case withUser == 0:
+		return fmt.Errorf("no followed sample of pid=%s has a user location", pid)
+	case missing > max(p.Period, total/50):
+		return fmt.Errorf("%d of %d ns of pid=%s have no user location", missing, total, pid)
 	}
-	if withUser != labelled {
-		t.Fatalf("%d of %d followed samples have a user location", withUser, labelled)
-	}
+	return nil
 }

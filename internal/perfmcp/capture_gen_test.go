@@ -157,3 +157,48 @@ func TestAnUnsupportedGenerationIsRecordedAsNone(t *testing.T) {
 		t.Fatalf("generations recorded on a filesystem without them: staging %d, files %+v", r.txn.in.StagingGen, r.txn.in.Files)
 	}
 }
+
+// TestAWriteWhoseGenerationCannotBeReadIsLeft: the identity of a file whose
+// generation could not be read is not proof, so the failed write's cleanup
+// does not remove the file by it.
+func TestAWriteWhoseGenerationCannotBeReadIsLeft(t *testing.T) {
+	s, _, _ := newCaptureServer(t)
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	genOf = func(*os.File) (uint32, error) { return 0, syscall.EIO }
+	defer func() { genOf = fileGen }()
+	if _, err := s.writeNewFile(root, "f", []byte("ours"), "test"); err == nil {
+		t.Fatal("the write succeeded with an unreadable generation")
+	}
+	if got, err := root.ReadFile("f"); err != nil || string(got) != "ours" {
+		t.Fatalf("f is %q, %v: removed by an identity without its generation", got, err)
+	}
+}
+
+// TestAStagingDirectoryWhoseGenerationCannotBeReadIsNotRecorded: staging
+// fails, and its device and inode are not recorded without the
+// generation, so the rollback has nothing to remove it by.
+func TestAStagingDirectoryWhoseGenerationCannotBeReadIsNotRecorded(t *testing.T) {
+	genOf = func(f *os.File) (uint32, error) {
+		if fi, err := f.Stat(); err == nil && fi.IsDir() {
+			return 0, syscall.EIO
+		}
+		return 0, errNoGeneration
+	}
+	defer func() { genOf = fileGen }()
+	s, d, _ := newCaptureServer(t)
+	r := drive(t, s, d, capCase{})
+	if r.committed || r.err == nil {
+		t.Fatalf("committed %v, err %v", r.committed, r.err)
+	}
+	if r.txn == nil {
+		t.Fatal("no transaction")
+	}
+	if r.txn.in.StagingDev != 0 || r.txn.in.StagingIno != 0 {
+		t.Fatalf("staging recorded as dev %d ino %d without its generation", r.txn.in.StagingDev, r.txn.in.StagingIno)
+	}
+}

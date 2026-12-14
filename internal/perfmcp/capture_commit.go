@@ -492,8 +492,10 @@ func (t *captureTxn) stopHeartbeat() {
 // writeNewFile creates name inside root (mode 0600, never replacing
 // anything), writes b and fsyncs it, and returns its identity, digest
 // included. op names the write for the seam. A failure removes the file
-// again, by the identity of what it holds then; a name that exists already
-// is an error wrapping fs.ErrExist.
+// again, by the identity of what it holds then, unless its generation
+// could not be read: that identity proves nothing, and the file stays for
+// recovery to prove by its token. A name that exists already is an error
+// wrapping fs.ErrExist.
 func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (fileIdentity, error) {
 	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -509,12 +511,13 @@ func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (
 		err = f.Sync()
 	}
 	var id fileIdentity
+	var genErr error
 	if fi, serr := f.Stat(); serr == nil {
 		var gen uint32
-		gen, serr = recordGen(f)
+		gen, genErr = recordGen(f)
 		id = identityOfGen(name, fi, gen)
 		if err == nil {
-			err = serr
+			err = genErr
 		}
 		id.SHA256, serr = hashFile(f)
 		if err == nil {
@@ -527,7 +530,7 @@ func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (
 		err = cerr
 	}
 	if err != nil {
-		if !errors.Is(err, errCrash) && id.SHA256 != "" {
+		if !errors.Is(err, errCrash) && id.SHA256 != "" && genErr == nil {
 			_, _, _ = removeByIdentity(root, name, id)
 		}
 		return fileIdentity{}, fmt.Errorf("cannot write the %s: %w", op, pathless(err))
@@ -603,13 +606,14 @@ func (t *captureTxn) makeStaging() error {
 		return capture.Errorf(capture.CodeDisk, "another process changed the capture's files; look at the series before capturing in it again",
 			"staging %s of series %s is %s after it was created", t.in.Staging, t.series, describeType(fi.Mode()))
 	}
-	st, _ := statOf(fi)
-	t.in.StagingDev, t.in.StagingIno = st.dev, st.ino
+	// The device, inode and generation are recorded together, once all
+	// three are known: a rollback removes the directory only by them.
 	gen, err := t.stagingGen(fi)
 	if err != nil {
 		return err
 	}
-	t.in.StagingGen = gen
+	st, _ := statOf(fi)
+	t.in.StagingDev, t.in.StagingIno, t.in.StagingGen = st.dev, st.ino, gen
 	if err := t.rewrite(); err != nil {
 		return err
 	}

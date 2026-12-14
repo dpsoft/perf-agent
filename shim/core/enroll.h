@@ -87,6 +87,8 @@
 
 #include <cstddef>
 
+#include "deadline.h"
+
 namespace perfagent {
 
 // How the rendezvous ended. Only kEnrollConfirmed means the consumer's
@@ -104,6 +106,12 @@ enum EnrollResult {
 
 // A stable short name for logs. Never null.
 const char *enroll_result_name(EnrollResult r);
+
+// Test seam: when set, called once per connect attempt after the address is
+// built and the socket exists, before any wait. Null in production. It lets
+// a test delay setup deterministically, to check where each API starts its
+// deadline.
+extern void (*enroll_after_setup_hook)(void);
 
 // Builds the rendezvous name (without the leading NUL of the abstract
 // namespace) for the mapping that contains `addr`, reading `maps_path` in
@@ -123,6 +131,11 @@ bool enroll_name_from_maps(const char *maps_path, unsigned long addr,
 // inside its own initialisation, so it is stated as one.
 EnrollResult enroll_connect(const char *name, unsigned timeout_ms);
 
+// enroll_connect against a deadline the caller already holds. Grant mode
+// uses it so the grant wait and this wait share one budget; enroll_connect
+// is exactly this with a deadline taken on entry.
+EnrollResult enroll_connect_until(const char *name, const Deadline &dl);
+
 // Writes the rendezvous name this image derives for itself into `out`, without
 // connecting to anything. Exists so a producer can LOG the name it computed:
 // the two ends derive it independently and never exchange it, so when they
@@ -140,6 +153,10 @@ bool enroll_self_name(char *out, size_t outsz);
 // on the probe semaphore" above. In an unprofiled process the whole call is
 // one /proc/self/maps read and a connect that is refused before it blocks.
 EnrollResult enroll_with_consumer(unsigned timeout_ms);
+
+// enroll_with_consumer against a deadline the caller already holds. There is
+// no "disabled" here: a spent deadline is a timeout.
+EnrollResult enroll_with_consumer_until(const Deadline &dl);
 
 // The rendezvous budget, from PERFAGENT_GPU_ENROLL_TIMEOUT_MS, or `dflt`
 // when unset or unparseable. An explicit 0 disables the rendezvous, which is

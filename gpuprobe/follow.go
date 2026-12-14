@@ -18,6 +18,9 @@ type FollowSource interface {
 	Current(pid uint32) (proctree.Gen, bool, error)
 	Subscribe(s proctree.Subscriber)
 	CountFailure(s proctree.Signal)
+	// Followed lists every followed generation now; quota mode accounts
+	// for the running workers from it before serving any grant.
+	Followed() ([]proctree.Gen, error)
 }
 
 var _ FollowSource = (*proctree.Tracker)(nil)
@@ -75,6 +78,27 @@ type gpuFollower struct {
 	owners   *proctree.Owners
 	registry *pidRegistry
 	mapsShim func(pid uint32) bool
+	// cfiAllowed, set only in quota mode, says whether a generation may get
+	// GPU CFI (a lifetime this collector granted, or an adopted one). It is
+	// asked about the member's own generation, and registration is then
+	// bound to that generation. Nil means always, which is every run
+	// without a quota.
+	cfiAllowed func(gen proctree.Gen) bool
+}
+
+// register queues m's GPU CFI if it maps the shim and, in quota mode, if its
+// own generation is permitted.
+func (f *gpuFollower) register(m proctree.Member) {
+	if !f.mapsShim(m.TGID) {
+		return
+	}
+	if f.cfiAllowed == nil {
+		f.registry.note(m.TGID)
+		return
+	}
+	if f.cfiAllowed(m.Gen) {
+		f.registry.noteGen(m.TGID, m.Gen)
+	}
 }
 
 func newGPUFollower(owners *proctree.Owners, registry *pidRegistry, shims []ShimFile) *gpuFollower {
@@ -100,9 +124,7 @@ func (f *gpuFollower) Added(m proctree.Member) error {
 	if res == proctree.AdoptStale {
 		return nil
 	}
-	if f.mapsShim(m.TGID) {
-		f.registry.note(m.TGID)
-	}
+	f.register(m)
 	return nil
 }
 
@@ -113,9 +135,7 @@ func (f *gpuFollower) Exec(m proctree.Member) error {
 	if err != nil || !ok {
 		return err
 	}
-	if f.mapsShim(m.TGID) {
-		f.registry.note(m.TGID)
-	}
+	f.register(m)
 	return nil
 }
 

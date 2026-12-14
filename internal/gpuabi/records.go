@@ -12,12 +12,15 @@ import (
 const (
 	Version = 1
 
-	SizeLaunch        = 48
-	SizeExec          = 48
-	SizeModuleLoad    = 40
-	SizePCSample      = 40
-	SizeConfig        = 24
-	SizeDropped       = 16
+	SizeLaunch     = 48
+	SizeExec       = 48
+	SizeModuleLoad = 40
+	SizePCSample   = 40
+	SizeConfig     = 24
+	SizeDropped    = 16
+	// SizeHealth is gpu_health_v1: one granted worker's cumulative CUPTI
+	// health, for the --gpu-max-workers report.
+	SizeHealth        = 32
 	SizeLaunchSampled = 56
 	SizeKernelName    = 272
 
@@ -334,6 +337,27 @@ func DecodeDropped(b []byte) (Dropped, error) {
 		return Dropped{}, ErrShortRecord
 	}
 	return Dropped{Count: binary.LittleEndian.Uint64(b[0:]), Class: b[8]}, nil
+}
+
+// Health is gpu_health_v1: a granted worker's CUPTI health, cumulative
+// since its CUPTI init. Every counter only grows.
+type Health struct {
+	EnableFailed  uint64 // contexts whose activity enable failed
+	Enabled       uint64 // contexts whose activity enable succeeded
+	Execs         uint64 // kernel execution records decoded
+	ZeroTimeExecs uint64 // of those, start or end timestamp 0
+}
+
+func DecodeHealth(b []byte) (Health, error) {
+	if len(b) < SizeHealth {
+		return Health{}, ErrShortRecord
+	}
+	return Health{
+		EnableFailed:  binary.LittleEndian.Uint64(b[0:]),
+		Enabled:       binary.LittleEndian.Uint64(b[8:]),
+		Execs:         binary.LittleEndian.Uint64(b[16:]),
+		ZeroTimeExecs: binary.LittleEndian.Uint64(b[24:]),
+	}, nil
 }
 
 type LaunchSampled struct {

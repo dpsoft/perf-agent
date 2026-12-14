@@ -16,6 +16,13 @@ agent.Start(ctx); time.Sleep(10*time.Second); agent.Stop(ctx)
 `--follow-children` does; see [Following child processes](usage.md#following-child-processes).
 `Stop` and `Close` stop following before they drain or close any profiler.
 
+With `WithFollowChildren` and `WithGPU`, `perfagent.WithGPUMaxWorkers(n)` or
+`perfagent.WithGPUMaxWorkersPercent(p, min, max)` lets only some workers
+activate GPU profiling, as `--gpu-max-workers` does;
+`WithGPUMaxWorkersLedger` and `WithGPUWorkerHealthTimeout` set the ledger size
+and the health timeout. See
+[GPU injection](gpu-injection.md#activating-gpu-profiling-in-only-some-workers).
+
 See the [`perfagent` package docs](../perfagent/) for in-memory output, custom label enrichers, and metrics exporters.
 
 GPU sensors are an independent finite collector, usable without `Agent.Start`:

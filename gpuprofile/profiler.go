@@ -31,6 +31,7 @@ import (
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/gpu/execlog"
 	"github.com/dpsoft/perf-agent/gpuprobe"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
@@ -60,6 +61,9 @@ type Config struct {
 	// (--follow-children): the consumer admits the followed set and fences
 	// its CFI registrations by owner epoch. Nil keeps today's behaviour.
 	Follow *proctree.Tracker
+
+	// Quota, with Follow, turns on --gpu-max-workers. Nil: no cap.
+	Quota *gpuprobe.QuotaConfig
 
 	// Symbolizer resolves the instruction pointers of a sampled launch's
 	// captured stack. The agent passes its own, so the GPU stacks resolve
@@ -225,6 +229,7 @@ func New(cfg Config) (*Profiler, error) {
 		PID:                       cfg.PID,
 		EagerPIDs:                 eager,
 		Follow:                    follow,
+		Quota:                     cfg.Quota,
 		Backend:                   gpu.BackendCUPTI,
 		Sink:                      timeline,
 		Symbolizer:                cfg.Symbolizer,
@@ -492,6 +497,12 @@ func (p *Profiler) Stop() { p.stop() }
 // quiet GPU from a lossy capture.
 func (p *Profiler) Stats() gpuprobe.Stats {
 	return p.consumer.Stats()
+}
+
+// FinalQuota is the consumer's --gpu-max-workers report, taken when Close
+// stopped its endpoints. Nil without a quota or before Close.
+func (p *Profiler) FinalQuota() *gpuquota.Report {
+	return p.consumer.FinalQuota()
 }
 
 // stop cancels the run loop once and waits for the final drain.

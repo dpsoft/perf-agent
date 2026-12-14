@@ -34,6 +34,17 @@ func (f *fakeFollow) Current(pid uint32) (proctree.Gen, bool, error) {
 	return proctree.Gen{TGID: pid, StartNS: 1}, f.followed[pid], nil
 }
 func (f *fakeFollow) Subscribe(proctree.Subscriber) {}
+func (f *fakeFollow) Followed() ([]proctree.Gen, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]proctree.Gen, 0, len(f.followed))
+	for p, ok := range f.followed {
+		if ok {
+			out = append(out, proctree.Gen{TGID: p, StartNS: 1})
+		}
+	}
+	return out, nil
+}
 func (f *fakeFollow) CountFailure(s proctree.Signal) {
 	f.mu.Lock()
 	f.failures[s]++

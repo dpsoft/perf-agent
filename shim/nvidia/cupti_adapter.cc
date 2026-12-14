@@ -9,6 +9,7 @@
 // Batch, Sampler, KernelNameTable, ClockFit, Drainer -- to synthetic events.
 // If this file emits what the stub emits, the consumer, the BPF program, the
 // stack capture and the projection all work unchanged.
+#include "activation.h"
 #include "batch.h"
 #include "burst.h"
 #include "clock.h"
@@ -16,6 +17,7 @@
 #include "cubinqueue.h"
 #include "drain.h"
 #include "enroll.h"
+#include "health.h"
 #include "kernelnames.h"
 #include "nvperfpin.h"
 #include "pcdrain.h"
@@ -82,6 +84,7 @@ PERFAGENT_USDT_EMITTER(gpu_sampling_window_v1, 24);
 // Producer-side loss of every class, including the two PC-sampling omissions
 // CUPTI documents and cannot recover.
 PERFAGENT_USDT_EMITTER(gpu_dropped_v1, 16);
+PERFAGENT_USDT_EMITTER(gpu_health_v1, 32);
 
 namespace {
 
@@ -825,6 +828,37 @@ std::atomic<uint64_t> g_ctx_enabled{0};         // sampling enabled and configur
 std::atomic<uint64_t> g_ctx_enable_failed{0};   // MUST be 0 on a healthy run
 std::atomic<uint64_t> g_ctx_destroyed{0};       // CONTEXT_DESTROY_STARTING
 std::atomic<uint64_t> g_ctx_disable_failed{0};  // MUST be 0 on a healthy run
+
+// Worker health for --gpu-max-workers (gpu_health_v1). g_health is enabled
+// once, in InitializeInjection, and only for a worker granted in grant mode:
+// every other worker pays one relaxed load per kernel record and does no
+// other health work. Its switch is atomic because CUPTI's buffer-completed
+// threads read it. See core/health.h for when a snapshot goes out.
+perfagent::HealthCounts g_health;
+std::mutex g_health_mu;
+perfagent::HealthGate g_health_gate;     // under g_health_mu
+long g_health_checked_ms = 0;            // under g_health_mu
+unsigned long g_health_seq = 0;          // under g_health_mu
+
+// Sends the health snapshot if the gate says so. Checked at most once a
+// second unless forced (init and the final flush).
+void health_check(bool force) {
+    if (!g_health.on()) return;
+    const long now_ms = (long)(mono_ns() / 1000000ull);
+    std::lock_guard<std::mutex> lk(g_health_mu);
+    if (!force && now_ms - g_health_checked_ms < 1000) return;
+    g_health_checked_ms = now_ms;
+    const perfagent::HealthCounters c{
+        g_ctx_enable_failed.load(std::memory_order_relaxed),
+        g_ctx_enabled.load(std::memory_order_relaxed),
+        g_health.execs(),
+        g_health.zero_time(),
+    };
+    if (!g_health_gate.should_emit(gpu_health_v1_enabled(), c, now_ms)) return;
+    gpu_health_v1 r{c.enable_failed, c.enabled, c.execs, c.zero_time_execs};
+    gpu_health_v1_emit(&r, 1, g_health_seq++);
+    g_health_gate.delivered(c, now_ms);
+}
 std::atomic<uint64_t> g_pc_records{0};          // (PC, stall) pairs put on the wire
 std::atomic<uint64_t> g_pc_pcs{0};              // distinct PCs seen
 std::atomic<uint64_t> g_pc_getdata_calls{0};
@@ -1958,6 +1992,7 @@ void CUPTIAPI buffer_requested(uint8_t **buffer, size_t *size, size_t *max_recor
 
 void handle_kernel(const CUpti_ActivityKernel12 *k) {
     g_activity_records.fetch_add(1, std::memory_order_relaxed);
+    g_health.count_exec(k->start == 0 || k->end == 0);
     note_device(k->deviceId);
     // A CUDA graph launch fires ONE runtime callback for the whole graph, so
     // gpu_launch_v1 gets one record where N kernels ran. The activity records
@@ -2472,6 +2507,7 @@ void on_timer_tick() {
     // same value, and read only by a counter that must stay 0.
     g_timer_tid.store(current_tid(), std::memory_order_relaxed);
     if (!g_tick_plan || g_tick_plan->drain_due(mono_ns())) on_tick();
+    health_check(false);
 }
 
 // The documented CUPTI shutdown hook. Without it the records still sitting in
@@ -2512,6 +2548,8 @@ void at_exit_handler() {
     // an offer to an absent listener refuses immediately -- so this cannot
     // turn process exit into a multi-second wait.
     if (g_cubins) g_cubins->drain(perfagent::cubin_offer_to_consumer, g_cubin_timeout_ms);
+    // The last health snapshot, with the final flush's executions counted.
+    health_check(true);
     report("exit");
 }
 
@@ -2559,6 +2597,39 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
     if (!done.compare_exchange_strong(expected, true)) return 1;
 
     open_log();
+
+    // Grant mode asks the agent for permission BEFORE CUPTI is loaded, because
+    // a worker can only be dormant at no cost if it never loads CUPTI at all:
+    // neither a late wake nor a sleep through cuptiFinalize gives the memory
+    // back. Only 'G' continues; every other outcome returns here, dormant for
+    // life. Always mode (the default) runs none of this. See core/activation.h.
+    //
+    // In grant mode the grant wait and the enroll wait below share ONE
+    // deadline, so the application is held in its own init for at most the
+    // configured budget, never twice it.
+    bool activation_unrecognised = false;
+    const char *activation_env = getenv("PERFAGENT_GPU_ACTIVATION");
+    const perfagent::ActivationMode activation =
+        perfagent::activation_mode(activation_env, &activation_unrecognised);
+    const bool grant_mode = activation == perfagent::kActivationGrant;
+    perfagent::Deadline socket_deadline{0};
+    if (grant_mode) {
+        socket_deadline = perfagent::Deadline::in(perfagent::enroll_timeout_ms(2000));
+        const perfagent::GrantResult g = perfagent::grant_with_consumer(socket_deadline);
+        if (activation_unrecognised) {
+            logf("perfagent-cupti: activation_unrecognised=%s\n", activation_env);
+        }
+        logf("perfagent-cupti: activation=grant grant=%s\n", perfagent::grant_result_name(g));
+        if (g != perfagent::kGrantGranted) {
+            fprintf(stderr, "perfagent-cupti: grant %s; the process runs unprofiled\n",
+                    perfagent::grant_result_name(g));
+            return 1;
+        }
+        // Before CUPTI exists, so its callback threads find it already on.
+        g_health.enable();
+    } else {
+        logf("perfagent-cupti: activation=always grant=n/a\n");
+    }
 
     // CUPTI is resolved at runtime, not linked (see cupti_dyn.h). Do it here,
     // before anything can call through the table, and DECLINE rather than
@@ -2623,7 +2694,8 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
     if (!perfagent::cubin_self_name(cubin_name, sizeof(cubin_name)))
         snprintf(cubin_name, sizeof(cubin_name), "<no-address>");
     perfagent::EnrollResult enrolled =
-        perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
+        grant_mode ? perfagent::enroll_with_consumer_until(socket_deadline)
+                   : perfagent::enroll_with_consumer(perfagent::enroll_timeout_ms(2000));
     // The gate for OFFERING captures -- see consumer_attached(). A confirmed
     // rendezvous is a positive statement that a consumer is attached, made
     // at a moment when the probe semaphore may still read zero.
@@ -2819,6 +2891,11 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
     // Seed the fit before any activity record can be converted.
     resample_clock();
 
+    // A granted worker reports its health from here on, starting now, so a
+    // worker that never launches a kernel still reports. The gate keeps it
+    // pending until the collector's probe is attached.
+    health_check(true);
+
     const unsigned drain_ms = env_uint("PERFAGENT_GPU_DRAIN_MS", 100);
     // ONE timer, serving ONE job: the activity drain. Two timer threads was
     // issue #99; a timer that touched PC sampling at all was issue #101, and
@@ -2826,8 +2903,12 @@ extern "C" __attribute__((visibility("default"))) int InitializeInjection(void) 
     // arguments are passed as "no burst poll" because there is none --- the
     // shorter-tick case in tick_period_ns is retained for a future second job
     // on this timer, not exercised by this one.
-    const uint64_t tick_ns = perfagent::tick_period_ns(
-        (uint64_t)drain_ms * 1000000ull, /*burst_tick_ns=*/0, /*tier_a=*/false);
+    // With health on the timer ticks at least once a second so a snapshot
+    // is never more than a second late; TickPlan keeps the drain at its own
+    // period. Without health the period is exactly the drain's.
+    const uint64_t tick_ns = perfagent::health_tick_ns(
+        perfagent::tick_period_ns((uint64_t)drain_ms * 1000000ull, /*burst_tick_ns=*/0, /*tier_a=*/false),
+        g_health.on());
     // drain_limit_ns, not the drain period: with Tier A off the timer already
     // runs at the drain period and a rate limit on top of it would skip any
     // tick that arrived a hair early. See core/tickplan.h.

@@ -40,6 +40,7 @@ import (
 
 	"github.com/dpsoft/perf-agent/gpu"
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/kernelver"
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/internal/usdt"
@@ -65,6 +66,9 @@ const (
 	// could define would be a counter that could not go non-zero, which is
 	// the failure mode this project has hit twelve times.
 	kindDropped = 10
+	// kindHealth is gpu_health_v1, one granted worker's cumulative CUPTI
+	// health. Its probe is attached only in quota mode.
+	kindHealth = 11
 
 	// kindMax mirrors KIND_MAX in bpf/gpu_usdt.bpf.c: the number of slots in
 	// the BPF-side `dropped` and `stacks_missing` arrays.
@@ -283,6 +287,8 @@ func cookieFor(probeName string) uint64 {
 		return kindConfig
 	case "gpu_dropped_v1":
 		return kindDropped
+	case "gpu_health_v1":
+		return kindHealth
 	}
 	return 0
 }
@@ -300,6 +306,10 @@ type Config struct {
 	// followed set only; the rendezvous and cubin listeners serve followed
 	// PIDs; CFI ownership is fenced by owner epochs.
 	Follow FollowSource
+
+	// Quota, with Follow, turns on --gpu-max-workers: a grant endpoint,
+	// GPU CFI only for granted or adopted lifetimes, and worker health.
+	Quota *QuotaConfig
 
 	// ShimFiles is the set of shim inodes to attach to. When non-empty it
 	// supersedes ShimPath.
@@ -531,6 +541,14 @@ type Stats struct {
 	// NotFollowed counts batches the program refused because their process
 	// is not in the followed set (follow mode only).
 	NotFollowed uint64
+	// QuotaKeyMisses counts batches in quota mode whose process had no
+	// followed lifetime to account them to; they get no GPU CFI.
+	QuotaKeyMisses uint64
+	// HealthRecords counts gpu_health_v1 records decoded (quota mode only
+	// attaches their probe).
+	HealthRecords uint64
+	// Quota is the --gpu-max-workers ledger's report; nil without a quota.
+	Quota *gpuquota.Report
 	// SequenceGaps counts batch-sequence positions that never arrived, per
 	// (kind, pid) stream. Producer threads take sequence numbers before they
 	// emit, so batches arrive out of order; a position is counted only once a
@@ -1652,6 +1670,11 @@ type Consumer struct {
 	// It has its own lock and is safe to use under c.mu; none of the methods
 	// c.mu-holding code calls does I/O or blocks. See pidRegistry.
 	unwind *pidRegistry
+	// quota is set in quota mode only (see quotaHooks); nil leaves every
+	// path exactly as it is without a quota.
+	quota *quotaHooks
+	// qs is quota mode's ledger, watcher and endpoints; nil without a quota.
+	qs *quotaState
 	// enroll serves the startup rendezvous that makes those tables exist
 	// before the first probe fires. Nil when the address could not be bound,
 	// which is not fatal: producers then register lazily on their first
@@ -1764,6 +1787,12 @@ func Attach(cfg Config) (c *Consumer, err error) {
 		if cookie == 0 || p.Provider != usdtProvider {
 			continue
 		}
+		// Worker health is quota bookkeeping: without a quota its probe is
+		// not attached, its semaphore stays zero and no producer does any
+		// health work.
+		if cookie == kindHealth && cfg.Quota == nil {
+			continue
+		}
 		if !p.HasSemaphore {
 			return nil, fmt.Errorf("probe %s has no semaphore; the shim cannot tell when to emit", p.Name)
 		}
@@ -1862,9 +1891,27 @@ func Attach(cfg Config) (c *Consumer, err error) {
 			err = serr
 			return
 		}
-		cfg.Follow.Subscribe(newGPUFollower(owners, c.unwind, shims))
+		follower := newGPUFollower(owners, c.unwind, shims)
+		if cfg.Quota != nil {
+			// Quota mode: prove the kernel, own both endpoints and charge the
+			// running workers before anything is served. See startQuota.
+			q, qerr := startQuota(cfg, c.unwind)
+			if qerr != nil {
+				err = qerr
+				return
+			}
+			c.qs, c.quota = q, q.hooks
+			follower.cfiAllowed = q.cfiAllowedGen
+		}
+		cfg.Follow.Subscribe(follower)
+	} else if cfg.Quota != nil {
+		err = errors.New("--gpu-max-workers needs --follow-children")
+		return
 	}
-	if cfg.PID != 0 {
+	// In quota mode there is no eager GPU CFI: at startup every running
+	// worker is an unknown, which gets CFI only once it proves itself (an
+	// authenticated enrolment or a valid execution).
+	if cfg.PID != 0 && c.qs == nil {
 		// Eager, and synchronous: one known process, and the cost is paid
 		// once at startup rather than against a live profiled application.
 		// This is what unwind/dwarfagent does for a per-PID profiler, where
@@ -1876,7 +1923,7 @@ func Attach(cfg Config) (c *Consumer, err error) {
 	// install their tables here: none of them can use the rendezvous, because
 	// all of them are already past the point where it would have caught them.
 	for _, p := range cfg.EagerPIDs {
-		if p <= 0 || p == cfg.PID {
+		if p <= 0 || p == cfg.PID || c.qs != nil {
 			continue
 		}
 		_, _ = c.unwind.registerNow(uint32(p)) //nolint:gosec // bounds-checked above
@@ -1897,7 +1944,12 @@ func Attach(cfg Config) (c *Consumer, err error) {
 	// Best-effort, never fatal, for the same reason as everything else here:
 	// a consumer with no rendezvous still profiles, registers lazily, and
 	// says so in Stats.UnwindEnrollListening.
-	if el, eerr := newEnrollListener(cfg, c.unwind); eerr != nil {
+	if c.qs != nil {
+		// Bound exclusively by startQuota; serving starts now, after the
+		// bootstrap accounting and before the link exists.
+		c.enroll = c.qs.enroll
+		c.qs.start()
+	} else if el, eerr := newEnrollListener(cfg, c.unwind); eerr != nil {
 		c.enrollErr = eerr.Error()
 	} else {
 		c.enroll = el
@@ -1999,7 +2051,8 @@ type batch struct {
 	// refusal, issue #94 - and the three Tier B loss classes are counted in
 	// Stats.DropsUnconsumed until the task that turns each into an
 	// operator-visible number lands. Nothing here is silent either way.
-	Drops []gpuabi.Dropped
+	Drops   []gpuabi.Dropped
+	Healths []gpuabi.Health
 }
 
 func decodeBatch(b []byte) (batch, error) {
@@ -2149,6 +2202,18 @@ func decodeBatch(b []byte) (batch, error) {
 				return batch{}, err
 			}
 			out.Drops = append(out.Drops, rec)
+		}
+	case kindHealth:
+		if count > len(payload)/gpuabi.SizeHealth {
+			return batch{}, gpuabi.ErrShortRecord
+		}
+		out.Healths = make([]gpuabi.Health, 0, count)
+		for i := 0; i < count; i++ {
+			rec, err := gpuabi.DecodeHealth(payload[i*gpuabi.SizeHealth:])
+			if err != nil {
+				return batch{}, err
+			}
+			out.Healths = append(out.Healths, rec)
 		}
 	}
 	return out, nil
@@ -2325,7 +2390,15 @@ func (c *Consumer) applyBatch(b batch) {
 	//
 	// O(1) and non-blocking; the compiling happens on the registry's own
 	// goroutine, never on this one. See pidRegistry.
-	c.unwind.note(b.PID)
+	//
+	// In quota mode first sight is not enough: only a lifetime this
+	// collector granted, an adopted unknown, or a served noncompliant client
+	// gets GPU CFI, and a valid execution may adopt an unknown first.
+	if c.quota == nil {
+		c.unwind.note(b.PID)
+	} else if gen, ok := c.quota.observeLocked(&c.stats, b); ok {
+		c.unwind.noteGen(b.PID, gen)
+	}
 
 	// A held launch is only ever waiting for a sampled record, and the
 	// sampled record it is waiting for would be the very next thing off the
@@ -2440,6 +2513,14 @@ func (c *Consumer) applyBatch(b batch) {
 		for _, d := range b.Drops {
 			c.stats.Records++
 			c.noteDropLocked(b.PID, d)
+		}
+	case kindHealth:
+		for _, h := range b.Healths {
+			c.stats.Records++
+			c.stats.HealthRecords++
+			if c.quota != nil {
+				c.quota.healthLocked(b.PID, h)
+			}
 		}
 	default:
 		// A kind neither side of the wire defines: carried, not normalized,
@@ -3388,6 +3469,17 @@ func (c *Consumer) Flush() {
 // under the same lock. Reading the map while another goroutine closes the map
 // fd does not crash — the lookup just fails — so the symptom would have been a
 // silent KernelDropped == 0, which is precisely the silent loss §6.1 forbids.
+// FinalQuota is the --gpu-max-workers report taken by Close once the grant
+// and enroll endpoints and the death watcher had stopped, so nothing in it
+// can be older than a decision made during shutdown. Nil without a quota or
+// before Close.
+func (c *Consumer) FinalQuota() *gpuquota.Report {
+	if c == nil {
+		return nil
+	}
+	return c.qs.final()
+}
+
 func (c *Consumer) Stats() Stats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -3436,6 +3528,10 @@ func (c *Consumer) Stats() Stats {
 	en := c.enroll.snapshot()
 	out.UnwindEnrollListening = c.enroll != nil
 	out.UnwindEnrollAddress = c.enroll.address()
+	if c.qs != nil {
+		r := c.qs.report()
+		out.Quota = &r
+	}
 	out.UnwindEnrollRequests = en.requests
 	out.UnwindEnrollConfirmed = en.confirmed
 	out.UnwindEnrollRefused = en.refused
@@ -3612,6 +3708,11 @@ func (c *Consumer) Close() error {
 	// mid-offer is released rather than left writing into a consumer that
 	// has gone.
 	if err := c.cubin.close(); err != nil {
+		errs = append(errs, err)
+	}
+	// Quota mode's grant endpoint and death watcher (its enroll listener is
+	// c.enroll, already closed above; closing it again is a no-op).
+	if err := c.qs.close(); err != nil {
 		errs = append(errs, err)
 	}
 	c.unwind.close()

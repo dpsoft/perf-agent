@@ -90,6 +90,7 @@ perf-agent
 shim/perfagent-gpu-stub
 shim/perfagent-gpu-fpless
 shim/perfagent-gpu-dlopen-host
+shim/perfagent-gpu-grant-host
 # The frame-pointer-less producer the phase gate drives, same story
 shim/perfagent-gpu-fpless
 # The CUDA test workload the NVIDIA adapter is proven against: built by

@@ -171,7 +171,7 @@ func TestProducerWireSizesMatchTheBPFRecordSizes(t *testing.T) {
 		kindPC: "REC_PC", kindLaunchSampled: "REC_LAUNCH_SAMPLED",
 		kindKernelName: "REC_KERNEL_NAME", kindStallMap: "REC_STALL_MAP",
 		kindSamplingWindow: "REC_SAMPLING_WINDOW", kindConfig: "REC_CONFIG",
-		kindDropped: "REC_DROPPED",
+		kindDropped: "REC_DROPPED", kindHealth: "REC_HEALTH",
 	}
 	checked := 0
 	for _, m := range re.FindAllStringSubmatch(string(src), -1) {

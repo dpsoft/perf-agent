@@ -206,6 +206,21 @@ Capabilities are the same set as a launched run; no `privileged`, no
 the pids it is attaching to, which is a genuine privilege increase over the
 sidecar and should be stated in a pod spec rather than absorbed quietly.
 
+### One sample per stack, or per execution
+
+By default `gpu-cuda-profile` merges executions with the same stack and labels
+into one sample, so its memory grows with the distinct stacks, not with the
+kernels run. With 64 processes launching about 256,000 kernels a second, one
+sample per execution was more than half of its heap. Totals and flame graphs
+are the same either way.
+
+`-per-execution-samples` writes one sample per execution instead, each
+labelled `gpu_correlation`, for workflows that narrow a profile to a single
+kernel execution (`pprof -tagfocus gpu_correlation=cupti:<id>`). That is how
+every run wrote its profile before this default changed. The final log line
+gives both counts: the samples written and the projected rows, one per
+execution or per PC sample.
+
 ## Multi-worker applications
 
 A training or serving job usually runs one process per GPU worker, started by

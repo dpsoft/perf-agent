@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `gpu-cuda-profile` merges executions with the same stack and labels into one
+  sample, as perf-agent already does, so its memory grows with distinct stacks
+  rather than with kernels. Totals and flame graphs are unchanged. In one test,
+  64 processes launching about 256,000 kernels a second for 20 s (3 runs):
+  - samples written: about 600,000 → 128;
+  - peak RSS: about 1.09 GB → 335 MB;
+  - CPU time in user mode: down by about a third.
+  `-per-execution-samples` restores the previous shape: one sample per
+  execution, each labelled `gpu_correlation`, for `pprof -tagfocus`.
+
 ### Fixed
 
 - `gpu-cuda-profile` and perf-agent's GPU profiler no longer lose CPU stacks

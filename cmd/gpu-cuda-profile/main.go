@@ -63,7 +63,6 @@ import (
 	"github.com/dpsoft/perf-agent/gpuprobe"
 	"github.com/dpsoft/perf-agent/internal/gpuabi"
 	"github.com/dpsoft/perf-agent/internal/shiminstall"
-	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/symbolize"
 	"github.com/dpsoft/perf-agent/symbolize/nvsym"
 
@@ -102,6 +101,7 @@ type options struct {
 	pcAck               *bool
 	mode                *string
 	shimDir             *string
+	perExecution        *bool
 }
 
 func defineFlags(fs *flag.FlagSet) *options {
@@ -172,6 +172,12 @@ func defineFlags(fs *flag.FlagSet) *options {
 				"Mounted read-write by the agent and read-only by the pods that load it. "+
 				"Required in collector mode, refused in agent mode, where -shim names the "+
 				"file directly and nothing is installed"),
+		perExecution: fs.Bool("per-execution-samples", false,
+			"write one sample per kernel execution, each labelled gpu_correlation, so a "+
+				"profile can be narrowed to one execution with pprof -tagfocus. Off by "+
+				"default: executions with the same stack and labels merge into one sample, "+
+				"so memory grows with the distinct stacks rather than with the kernels run. "+
+				"Totals and flame graphs are the same either way"),
 		nvSymbols: fs.String("nvidia-symbols", "",
 			"cache directory for NVIDIA's CUDA Toolkit Symbol Server; enables fetching "+
 				"symbols for libcuda/libcupti/libcuBLAS, which ship stripped. Off unless set: "+
@@ -245,6 +251,7 @@ var attachSafeFlags = map[string]bool{
 	"rediscover-every":            true,
 	"mode":                        true,
 	"shim-dir":                    true,
+	"per-execution-samples":       true,
 }
 
 // collectorShimFiles installs the carried shim and returns every inode the
@@ -713,27 +720,18 @@ func main() {
 	//
 	// So the ring holds a drain interval rather than a run, and the profile
 	// -- not the timeline -- is what accumulates.
-	builders := pprof.NewProfileBuilders(pprof.BuildersOptions{SampleRate: 1})
-	totalSamples := 0
+	sink := newProfileSink(store, *opt.perExecution)
 	var lastSnap gpu.Snapshot
 	var lastProj gpu.ProjectionStats
 	snapshots := 0
 	seenAnomaly := map[string]bool{}
-	// One gpu_pc budget for the run: the profile accumulates across
-	// snapshots, so a budget per snapshot would allow one ceiling of
-	// distinct values per snapshot.
-	pcLabels := gpu.NewPCLabelBudget(0)
 	collect := func() {
 		snap := timeline.Snapshot()
-		// ProjectExecutionsWith rather than ProjectExecutions so the
-		// projection's own losses reach the operator: gpu_pc labels dropped
-		// at the cardinality ceiling are invisible in the profile itself, and
-		// JoinHealthWith is the only place they are reported.
-		samples, projStats := gpu.ProjectExecutionsWith(snap, gpu.ProjectionConfig{Modules: store, PCLabels: pcLabels})
-		for i := range samples {
-			builders.AddSample(&samples[i])
-		}
-		totalSamples += len(samples)
+		// add returns the projection's own losses so they reach the
+		// operator: gpu_pc labels dropped at the cardinality ceiling are
+		// invisible in the profile itself, and JoinHealthWith is the only
+		// place they are reported.
+		projStats := sink.add(snap)
 		snapshots++
 		lastSnap, lastProj = snap, projStats
 		// Health is per-snapshot, and printing all of it would put one clean
@@ -868,7 +866,7 @@ func main() {
 
 	// The last drain interval, and in launch mode the only one.
 	collect()
-	if totalSamples == 0 {
+	if sink.rows == 0 {
 		// In launch mode an empty pipeline is a bug: this command started a
 		// workload it knows launches kernels. In attach mode it is most
 		// often a fact about the target -- a process that was idle for the
@@ -887,11 +885,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, b := range builders.Builders {
-		if _, err := b.Write(f); err != nil {
-			log.Fatalf("write profile: %v", err)
-		}
-		break
+	if err := sink.write(f); err != nil {
+		log.Fatalf("write profile: %v", err)
 	}
 	if err := f.Close(); err != nil {
 		log.Fatalf("close %s: %v", *opt.out, err)
@@ -904,11 +899,11 @@ func main() {
 	// expected_sampled=0 beside a healthy attached run would read as a
 	// shortfall rather than as an inapplicable number.
 	if attach {
-		log.Printf("wrote %s: %d samples from %v over %d drain intervals, stats=%+v",
-			*opt.out, totalSamples, describeTargets(targets), snapshots, st)
+		log.Printf("wrote %s: %d samples (%d projected rows) from %v over %d drain intervals, stats=%+v",
+			*opt.out, sink.samples(), sink.rows, describeTargets(targets), snapshots, st)
 	} else {
-		log.Printf("wrote %s: %d samples, launches=%d expected_sampled=%d stats=%+v",
-			*opt.out, totalSamples, launches, wantSampled, st)
+		log.Printf("wrote %s: %d samples (%d projected rows), launches=%d expected_sampled=%d stats=%+v",
+			*opt.out, sink.samples(), sink.rows, launches, wantSampled, st)
 	}
 	// c.Stats() above is ingestion: what arrived off the ringbuf. This is
 	// attribution: what the timeline could join it to, and what it evicted

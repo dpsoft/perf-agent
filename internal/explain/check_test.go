@@ -3,6 +3,7 @@ package explain
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -800,32 +801,58 @@ func TestFailureIndexesAndCountsAreDecimalStrings(t *testing.T) {
 	}
 }
 
-// Tokenize is linear: a long run of digits that may not start a number is
-// scanned once, not once per digit. Quadratic scanning took seconds here.
-func TestTokenizeIsLinearInDigitRuns(t *testing.T) {
-	run := "a" + strings.Repeat("1", 8191)
-	start := time.Now()
-	for range 64 {
-		if segs := Tokenize(run); len(segs) != 1 || segs[0].Kind != SegmentText {
-			t.Fatalf("Tokenize(a111…) = %d segments", len(segs))
-		}
+// fastest is the shortest of five timings of f, which keeps a slow moment
+// of a shared machine out of a comparison.
+func fastest(f func()) time.Duration {
+	best := time.Duration(math.MaxInt64)
+	for range 5 {
+		start := time.Now()
+		f()
+		best = min(best, time.Since(start))
 	}
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Errorf("64 tokenizations of an 8 KiB digit run took %v", d)
+	return best
+}
+
+// linearRatio is how much longer f takes on a run of digits 8 times as long.
+// Linear work gives about 8, quadratic about 64. A ratio rather than a time
+// budget: a uniformly slower runner, coverage or the race detector slows
+// both sizes alike.
+func linearRatio(f func(run string)) float64 {
+	short, long := "a"+strings.Repeat("1", 1023), "a"+strings.Repeat("1", 8191)
+	f(long) // warm up
+	return float64(fastest(func() { f(long) })) / float64(fastest(func() { f(short) }))
+}
+
+// Tokenize is linear: a long run of digits that may not start a number is
+// scanned once, not once per digit.
+func TestTokenizeIsLinearInDigitRuns(t *testing.T) {
+	if segs := Tokenize("a" + strings.Repeat("1", 8191)); len(segs) != 1 || segs[0].Kind != SegmentText {
+		t.Fatalf("Tokenize(a111…) = %d segments", len(segs))
 	}
 	if segs := Tokenize("about41% and a" + strings.Repeat("1", 50) + "%"); len(segs) != 4 || segs[1].Text != "41%" || segs[3].Text != strings.Repeat("1", 50)+"%" {
 		t.Errorf("percent runs after letters: %+v", segs)
 	}
+	ratio := linearRatio(func(run string) {
+		for range 64 {
+			Tokenize(run)
+		}
+	})
+	t.Logf("tokenizing 8x the digits took %.1fx as long", ratio)
+	if ratio > 24 {
+		t.Errorf("tokenizing 8x the digits took %.1fx as long: not linear", ratio)
+	}
 
 	v, b := cpuBasic(t)
-	var exps []string
-	for range 64 {
-		exps = append(exps, fmt.Sprintf(`{"node": %q, "prose": %q}`, b, run))
-	}
-	start = time.Now()
-	r, _ := check(t, v, "["+strings.Join(exps, ",")+"]")
-	mustOK(t, r)
-	if d := time.Since(start); d > 500*time.Millisecond {
-		t.Errorf("checking 64 explanations of 8 KiB digit runs took %v", d)
+	ratio = linearRatio(func(run string) {
+		var exps []string
+		for range 64 {
+			exps = append(exps, fmt.Sprintf(`{"node": %q, "prose": %q}`, b, run))
+		}
+		r, _ := check(t, v, "["+strings.Join(exps, ",")+"]")
+		mustOK(t, r)
+	})
+	t.Logf("checking 8x the digits took %.1fx as long", ratio)
+	if ratio > 24 {
+		t.Errorf("checking 64 explanations of 8x the digits took %.1fx as long: not linear", ratio)
 	}
 }

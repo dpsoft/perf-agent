@@ -510,7 +510,12 @@ func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (
 	}
 	var id fileIdentity
 	if fi, serr := f.Stat(); serr == nil {
-		id = identityOfGen(name, fi, recordGen(f))
+		var gen uint32
+		gen, serr = recordGen(f)
+		id = identityOfGen(name, fi, gen)
+		if err == nil {
+			err = serr
+		}
 		id.SHA256, serr = hashFile(f)
 		if err == nil {
 			err = serr
@@ -600,12 +605,11 @@ func (t *captureTxn) makeStaging() error {
 	}
 	st, _ := statOf(fi)
 	t.in.StagingDev, t.in.StagingIno = st.dev, st.ino
-	if df, err := t.ser.Open(t.in.Staging); err == nil {
-		if dfi, err := df.Stat(); err == nil && os.SameFile(fi, dfi) {
-			t.in.StagingGen = recordGen(df)
-		}
-		_ = df.Close()
+	gen, err := t.stagingGen(fi)
+	if err != nil {
+		return err
 	}
+	t.in.StagingGen = gen
 	if err := t.rewrite(); err != nil {
 		return err
 	}
@@ -764,7 +768,11 @@ func (t *captureTxn) validateOne(out, final string) (fileIdentity, error) {
 	if after, err := f.Stat(); err != nil || after.Size() != fi.Size() {
 		return fileIdentity{}, capture.Errorf(capture.CodePerfAgentFailed, "", "output %s changed while it was validated", out)
 	}
-	id := identityOfGen(final, fi, recordGen(f))
+	gen, err := recordGen(f)
+	if err != nil {
+		return fileIdentity{}, err
+	}
+	id := identityOfGen(final, fi, gen)
 	id.Staged, id.SHA256 = out, sum
 	return id, nil
 }
@@ -1081,6 +1089,25 @@ func (t *captureTxn) removeFinals() error {
 // path is walked after the check; its identity proves it is the capture's
 // private 0700 workspace. Anything else stays, and so does the directory
 // then. The empty directory is moved aside, checked again and removed.
+// stagingGen is the generation of the staging directory just made, read
+// through an open directory that must be the one fi describes.
+func (t *captureTxn) stagingGen(fi fs.FileInfo) (uint32, error) {
+	df, err := t.ser.Open(t.in.Staging)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = df.Close() }()
+	dfi, err := df.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !os.SameFile(fi, dfi) {
+		return 0, capture.Errorf(capture.CodeDisk, "another process changed the capture's files; look at the series before capturing in it again",
+			"staging %s of series %s changed after it was created", t.in.Staging, t.series)
+	}
+	return recordGen(df)
+}
+
 func (t *captureTxn) removeStaging() error { return t.removeStagingDir(t.in.Staging) }
 
 // removeStagingDir is removeStaging for the staging directory under the

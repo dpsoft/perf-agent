@@ -3,6 +3,7 @@ package perfmcp
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -115,5 +116,44 @@ func TestAStagingDirectoryOfAnotherGenerationIsLeft(t *testing.T) {
 	notes := crashRecover(t, s, d, clk)
 	if got, err := os.ReadFile(filepath.Join(staging, "cpu.pb.gz")); err != nil || string(got) != "user" {
 		t.Fatalf("the later directory's file is %q, %v (notes %q)", got, err, notes)
+	}
+}
+
+// TestAGenerationReadFailureWhileRecordingFailsTheRecord: a generation
+// that cannot be read for a reason other than an unsupported filesystem
+// is not recorded as none: the capture does not commit, and a read of
+// a small file fails.
+func TestAGenerationReadFailureWhileRecordingFailsTheRecord(t *testing.T) {
+	genOf = func(*os.File) (uint32, error) { return 0, syscall.EIO }
+	defer func() { genOf = fileGen }()
+	s, d, _ := newCaptureServer(t)
+	if r := drive(t, s, d, capCase{}); r.committed || r.err == nil {
+		t.Fatalf("committed %v, err %v", r.committed, r.err)
+	}
+
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	writeFile(t, root, "f", "ours")
+	if _, _, _, err := readSmall(root, "f", 64); err == nil {
+		t.Fatal("readSmall recorded no generation after a failed read")
+	}
+}
+
+// TestAnUnsupportedGenerationIsRecordedAsNone: a filesystem that reports
+// no generation records none, and the capture commits.
+func TestAnUnsupportedGenerationIsRecordedAsNone(t *testing.T) {
+	genOf = func(*os.File) (uint32, error) { return 0, errNoGeneration }
+	defer func() { genOf = fileGen }()
+	s, d, _ := newCaptureServer(t)
+	r := drive(t, s, d, capCase{})
+	if !r.committed || r.err != nil {
+		t.Fatalf("committed %v, err %v", r.committed, r.err)
+	}
+	if r.txn.in.StagingGen != 0 || slices.ContainsFunc(r.txn.in.Files, func(f fileIdentity) bool { return f.Gen != 0 }) {
+		t.Fatalf("generations recorded on a filesystem without them: staging %d, files %+v", r.txn.in.StagingGen, r.txn.in.Files)
 	}
 }

@@ -11,14 +11,16 @@ var errNoGeneration = errors.New("the filesystem reports no inode generation")
 // genOf reads an open file's inode generation; a seam for tests.
 var genOf = fileGen
 
-// recordGen is the generation to record for f: 0, which no check relies
-// on, when it cannot be read.
-func recordGen(f *os.File) uint32 {
+// recordGen is the generation to record for f: 0 on a filesystem that
+// reports none, where a record keeps the device, inode, size and digest
+// rule. Any other failure is returned: a record without the generation
+// the filesystem has would pass where it should not.
+func recordGen(f *os.File) (uint32, error) {
 	g, err := genOf(f)
-	if err != nil {
-		return 0
+	if errors.Is(err, errNoGeneration) {
+		return 0, nil
 	}
-	return g
+	return g, err
 }
 
 // genWhy says why the open file f is not of the recorded generation want,

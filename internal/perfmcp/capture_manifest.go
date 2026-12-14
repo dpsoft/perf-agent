@@ -197,7 +197,11 @@ func readSmall(root *os.Root, name string, limit int64) ([]byte, fs.FileInfo, ui
 	if err == nil && int64(len(b)) > limit {
 		err = fmt.Errorf("%s is over %d bytes", name, limit)
 	}
-	return b, fi, recordGen(f), err
+	gen, gerr := recordGen(f)
+	if err == nil {
+		err = gerr
+	}
+	return b, fi, gen, err
 }
 
 // errNotRegular is a name that is a symbolic link or not a regular file.

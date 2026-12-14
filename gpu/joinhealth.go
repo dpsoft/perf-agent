@@ -437,12 +437,17 @@ func joinAnomalies(snap Snapshot, proj ProjectionStats) []string {
 	// execution found them, which is the population that genuinely reaches the
 	// profile as GPU time with no CPU stack.
 	if lc.EvictedCapacityUnjoined > 0 {
+		capacity := fmt.Sprintf("capacity %d", lc.Capacity)
+		if lc.Grown > 0 {
+			capacity += fmt.Sprintf(" after growing %d times", lc.Grown)
+		}
 		add("launch cache evicted %s at capacity BEFORE their execution arrived (%d live, "+
-			"%d evicted in total) — that GPU time is in the profile with no CPU stack. The "+
-			"cache is too small for the launch-to-execution latency at this rate: raise "+
-			"TimelineConfig.LaunchCache.Capacity, or snapshot more often so executions "+
+			"%s, %d evicted in total) — that GPU time is in the profile with no CPU stack. "+
+			"Launches waiting for their execution outnumbered the cache at this rate: raise "+
+			"TimelineConfig.LaunchCache.MaxCapacity, or snapshot more often so executions "+
 			"join sooner",
-			plural(lc.EvictedCapacityUnjoined, "launch", "launches"), lc.Live, lc.EvictedCapacity)
+			plural(lc.EvictedCapacityUnjoined, "launch", "launches"), lc.Live, capacity,
+			lc.EvictedCapacity)
 	}
 	if lc.EvictedHorizon > 0 {
 		add("launch cache evicted %s past HorizonNs — they aged out before their execution "+

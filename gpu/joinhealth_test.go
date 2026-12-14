@@ -278,7 +278,22 @@ func TestJoinHealthLostLaunchesAreRaisedEvenWhenEveryJoinWasExact(t *testing.T) 
 	assert.Contains(t, lines[0], "512 executions, all exact")
 	assert.Contains(t, lines[0], "; 1 anomaly")
 	assert.Contains(t, lines[1], "launch cache evicted 47 launches at capacity BEFORE")
-	assert.Contains(t, lines[1], "TimelineConfig.LaunchCache.Capacity")
+	assert.Contains(t, lines[1], "TimelineConfig.LaunchCache.MaxCapacity")
+}
+
+// The loss line names the capacity it was evicted at, so an operator can tell
+// a cache that never grew from one that hit its ceiling.
+func TestTheLossNamesTheCapacityItHappenedAt(t *testing.T) {
+	snap := healthySnapshot()
+	snap.LaunchCache.EvictedCapacity = 47
+	snap.LaunchCache.EvictedCapacityUnjoined = 47
+	snap.LaunchCache.Capacity = 1 << 20
+	snap.LaunchCache.Grown = 4
+
+	lines := JoinHealth(snap)
+
+	require.Len(t, lines, 2)
+	assert.Contains(t, lines[1], "capacity 1048576 after growing 4 times")
 }
 
 // The regression this pins (issue #137): a bounded LRU reaching its bound is

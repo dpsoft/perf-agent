@@ -285,3 +285,60 @@ func TestMarkingAnEvictedLaunchIsHarmless(t *testing.T) {
 		t.Errorf("marking an absent correlation changed the counters: %+v", st)
 	}
 }
+
+// A launch still waiting for its execution is worth more room: the cache
+// grows rather than evict it, up to MaxCapacity.
+func TestLaunchCacheGrowsRatherThanEvictAnUnjoinedLaunch(t *testing.T) {
+	c := NewLaunchCache(LaunchCacheConfig{Capacity: 2, MaxCapacity: 8})
+	for i := range 5 {
+		c.Put(launch(strconv.Itoa(i), uint64(10*(i+1))))
+	}
+	st := c.Stats()
+	assert.Equal(t, 5, st.Live, "every launch is still waiting, so none is evicted")
+	assert.Zero(t, st.EvictedCapacity)
+	assert.Equal(t, 8, st.Capacity, "2 doubled twice")
+	assert.Equal(t, uint64(2), st.Grown)
+}
+
+// A joined launch has done its job: it is evicted at capacity as before, and
+// the cache does not grow to keep it.
+func TestLaunchCacheDoesNotGrowForJoinedLaunches(t *testing.T) {
+	c := NewLaunchCache(LaunchCacheConfig{Capacity: 2, MaxCapacity: 8})
+	for _, id := range []string{"a", "b"} {
+		c.Put(launch(id, 10))
+		_, ok := c.Get(CorrelationID{Backend: BackendCUPTI, Value: id})
+		require.True(t, ok)
+	}
+	c.Put(launch("c", 20))
+	st := c.Stats()
+	assert.Equal(t, 2, st.Capacity)
+	assert.Zero(t, st.Grown)
+	assert.Equal(t, uint64(1), st.EvictedCapacity)
+	assert.Zero(t, st.EvictedCapacityUnjoined)
+}
+
+// At the ceiling the cache evicts the oldest launch, joined or not, and counts
+// the loss.
+func TestLaunchCacheEvictsUnjoinedLaunchesAtTheCeiling(t *testing.T) {
+	c := NewLaunchCache(LaunchCacheConfig{Capacity: 2, MaxCapacity: 4})
+	for i := range 6 {
+		c.Put(launch(strconv.Itoa(i), uint64(10*(i+1))))
+	}
+	st := c.Stats()
+	assert.Equal(t, 4, st.Live)
+	assert.Equal(t, 4, st.Capacity)
+	assert.Equal(t, uint64(2), st.EvictedCapacityUnjoined)
+}
+
+// Without a ceiling above Capacity the cache never grows: the bound a caller
+// set is the bound it gets.
+func TestLaunchCacheWithoutACeilingDoesNotGrow(t *testing.T) {
+	c := NewLaunchCache(LaunchCacheConfig{Capacity: 2})
+	for i := range 3 {
+		c.Put(launch(strconv.Itoa(i), uint64(10*(i+1))))
+	}
+	st := c.Stats()
+	assert.Equal(t, 2, st.Capacity)
+	assert.Zero(t, st.Grown)
+	assert.Equal(t, uint64(1), st.EvictedCapacityUnjoined)
+}

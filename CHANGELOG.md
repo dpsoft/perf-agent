@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `gpu-cuda-profile` and perf-agent's GPU profiler no longer lose CPU stacks
+  at very high launch rates. When the launch cache fills with launches still
+  waiting for their execution, it doubles in size, up to 16 times its default
+  (1,048,576 launches), instead of evicting them. With 64 processes launching
+  about 256,000 kernels a second, the lost launches went from hundreds or
+  thousands per run to none, and peak memory rose by about 5% (roughly 1.0 GB
+  to 1.06 GB). Above the ceiling the loss is still reported, now naming the
+  capacity it happened at.
+  ([#290](https://github.com/dpsoft/perf-agent/issues/290))
+
 ## [1.6.0] - 2026-12-14
 
 A feature release. perf-agent can follow a process tree (`--follow-children`)

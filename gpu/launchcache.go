@@ -14,6 +14,15 @@ type LaunchCacheConfig struct {
 	Capacity  int
 	HorizonNs uint64
 
+	// MaxCapacity lets the cache grow past Capacity rather than evict a
+	// launch whose execution has not joined it yet. The cache doubles each
+	// time the oldest launch is still waiting, up to MaxCapacity. A launch
+	// waits for as long as the producer takes to report its execution plus
+	// the time to the next Snapshot, so at a high launch rate the waiting
+	// launches alone can outnumber Capacity. Zero, or anything not above
+	// Capacity, keeps the cache at Capacity.
+	MaxCapacity int
+
 	// MaxAdvanceNs bounds how far a single Put may advance the cache's
 	// observed-time horizon anchor (newestNs) in one step. Timestamps arrive
 	// out of order and asynchronously from potentially multiple producers;
@@ -37,6 +46,10 @@ type LaunchCacheConfig struct {
 // indistinguishable from a correlation bug.
 type LaunchCacheStats struct {
 	Live int `json:"live"`
+	// Capacity is the bound in force now: Capacity from the config, or more
+	// once the cache has grown. Grown counts the doublings.
+	Capacity int    `json:"capacity"`
+	Grown    uint64 `json:"grown,omitempty"`
 
 	// EvictedCapacity is every eviction at the capacity bound, and on a long
 	// run it is mostly a NON-EVENT: a bounded LRU reaching its bound is what
@@ -50,12 +63,19 @@ type LaunchCacheStats struct {
 	// CPU stack.
 	EvictedCapacity         uint64 `json:"evicted_capacity,omitempty"`
 	EvictedCapacityUnjoined uint64 `json:"evicted_capacity_unjoined,omitempty"`
-	EvictedHorizon     uint64 `json:"evicted_horizon,omitempty"`
-	Replaced           uint64 `json:"replaced,omitempty"`
-	AnomalousTimestamp uint64 `json:"anomalous_timestamp,omitempty"`
+	EvictedHorizon          uint64 `json:"evicted_horizon,omitempty"`
+	Replaced                uint64 `json:"replaced,omitempty"`
+	AnomalousTimestamp      uint64 `json:"anomalous_timestamp,omitempty"`
 }
 
 const defaultLaunchCacheCapacity = 65536
+
+// DefaultLaunchCacheMaxCapacity is the ceiling the profilers let the launch
+// cache grow to: sixteen times the default capacity. At about 256k launches a
+// second the launches waiting for their execution reach several hundred
+// thousand; a cache this size holds them, and it is only reached by a
+// workload that needs it.
+const DefaultLaunchCacheMaxCapacity = 16 * defaultLaunchCacheCapacity
 
 // defaultMaxAdvanceNs bounds how far one Put may move the horizon anchor when
 // the caller has not chosen a bound (LaunchCacheConfig.MaxAdvanceNs == 0). A
@@ -242,6 +262,7 @@ func (c *LaunchCache) Stats() LaunchCacheStats {
 	defer c.mu.Unlock()
 	s := c.stats
 	s.Live = len(c.byCorr)
+	s.Capacity = c.cfg.Capacity
 	return s
 }
 
@@ -264,6 +285,9 @@ func (c *LaunchCache) evictLocked() {
 		}
 	}
 	for len(c.byCorr) > c.cfg.Capacity {
+		if c.growLocked() {
+			continue
+		}
 		id, ok := c.order.evictOldestLive(c.isLiveLocked)
 		if !ok {
 			break
@@ -276,4 +300,20 @@ func (c *LaunchCache) evictLocked() {
 		delete(c.byCorr, id)
 		c.stats.EvictedCapacity++
 	}
+}
+
+// growLocked doubles the capacity, up to MaxCapacity, when the launch next in
+// line for eviction is still waiting for its execution. It reports whether it
+// grew. The caller must hold c.mu.
+func (c *LaunchCache) growLocked() bool {
+	if c.cfg.Capacity >= c.cfg.MaxCapacity {
+		return false
+	}
+	id, ok := c.order.peekOldestLive(c.isLiveLocked)
+	if !ok || c.byCorr[id].joined {
+		return false
+	}
+	c.cfg.Capacity = min(2*c.cfg.Capacity, c.cfg.MaxCapacity)
+	c.stats.Grown++
+	return true
 }

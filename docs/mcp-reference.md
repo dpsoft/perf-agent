@@ -124,13 +124,13 @@ What the `source` tool says about how a file relates to the profiled build.
 
 - It opens no outgoing connection and no listener, and starts no process except at reviewed sites: the read-only `git` probe in `git.go` (`exec.LookPath("git")`), and for capture `exec_linux.go`, whose `selfCommand` re-runs this binary as a capture's reaper or launcher and whose `startPerfAgent` runs the verified perf-agent, and `launch_linux.go`, whose `syscall.Exec` runs the command after `PR_SET_NO_NEW_PRIVS`, and whose reaper sets `PR_SET_CHILD_SUBREAPER`. A test scans every non-standard package the binary links and holds those sites to these shapes. It is drift protection for review, not a defence against a committer set on evading it.
 - It writes only pages under `--output` and captures in the capture directory, plus a launched command's cgroup (`perf-agent-mcp-<id>`, in a delegated cgroup v2 subtree).
-- Retention deletes only inside the capture directory, and only files whose device, inode, generation, size and SHA-256 still match their manifest. It moves each file to a quarantine name and checks it again right before the unlink.
+- Retention deletes only inside the capture directory, and only files whose device, inode, size and SHA-256 still match their manifest, and their inode generation where the filesystem reports one. On filesystems without generations, and for captures recorded before them, the check uses the other fields only. It moves each file to a quarantine name and checks it again right before the unlink.
 
 ## Known limits
 
 - A launched command is arbitrary code as the user. `--capture-command` narrows what may run, but an allowed interpreter still runs anything.
 - A target that turns privileged between two checks (one per second) can be profiled until the next one.
-- Killing both the server and its reaper (`kill -9`) leaves the capture's processes running. Processes that survive `Capture.StopGrace` are reported as `stuck_child`.
+- Cleanup is bounded, not guaranteed. Without a delegated cgroup v2 subtree the reaper falls back to a child subreaper, and failing that to the command's process group, so descendants can survive; the result says so. Processes that survive `Capture.StopGrace` are reported as `stuck_child`. Killing both the server and its reaper (`kill -9`) leaves the capture's processes running.
 - A crash mid-write can leave a temporary or quarantined file that nothing proves the server made. It is never deleted automatically; `capture_list` counts it under `leftovers`, so remove it by hand.
 - `Capture.WindowCaptures` and `Capture.WindowDuration` count per server process; restarting the server resets them.
 - After a remount that changes the device number (some btrfs subvolumes), retention can no longer prove captures are its own and keeps them.

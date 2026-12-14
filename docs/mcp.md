@@ -104,14 +104,14 @@ Every code is listed in the [reference](mcp-reference.md#failure-codes).
 
 Captures are written under `<profiles>/captures` (`--captures`), each with a manifest, so a restarted server finds them again.
 
-Old captures are deleted after 7 days (`--capture-ttl`), beyond 10 per series, or when the directory passes its 4 GiB budget. Kept captures and baselines are never deleted. Only files the server can prove it wrote are deleted: each file must still match the size, inode and SHA-256 its manifest records. Anything else is left in place.
+Old captures are deleted after 7 days (`--capture-ttl`), beyond 10 per series, or when the directory passes its 4 GiB budget. `keep: true` captures are never deleted, so keep any baseline you need to retain: only the latest baseline of each series is protected automatically. Only files the server can prove it wrote are deleted: each file must still match the size, inode and SHA-256 its manifest records. Anything else is left in place.
 
 ### Safety
 
 - **One capture at a time**, across every server that shares the capture directory.
 - **Only your processes:** a `pid` must be an ordinary process of yours, with no capabilities. It is re-checked every second, and a change discards the capture.
 - **Commands** run without a shell, with `no_new_privs` and a scrubbed environment, and in a cgroup of their own when your session delegates one. `--capture-command` limits which programs may run.
-- **Nothing outlives the session:** a detached reaper ends every capture's processes when the client disconnects or the server dies.
+- **Cleanup:** a detached reaper ends a capture's processes when the client disconnects or the server dies. Without a delegated cgroup, some descendants can survive; the result says so (see [known limits](mcp-reference.md#known-limits)).
 - **No network:** the server opens no connection and no listener. A test scans the code it links to keep it that way.
 
 A launched command still runs arbitrary code as you. The guardrails bound the agent, not malware already running as your user.
@@ -128,7 +128,7 @@ A launched command still runs arbitrary code as you. The guardrails bound the ag
 | `--perf-agent PATH` | The capabilities-set perf-agent binary. Enables capture. |
 | `--captures DIR` | The capture directory, inside the profiles root. Default `<profiles>/captures`. |
 | `--capture-command PATH` | Only these programs may be launched. Repeatable. |
-| `--capture-ttl AGE` | Delete unkept captures older than this. Default `168h`; `0` keeps all. |
+| `--capture-ttl AGE` | Delete unkept captures older than this. Default `168h`. `0` turns age expiry off; the count and space limits still apply. |
 | `--gpu-shim PATH` | The CUPTI adapter, for `gpu` captures. |
 | `--limit Name=Value` | Override a [limit](mcp-reference.md#limits). Repeatable. |
 | `--version` | Print the version. |

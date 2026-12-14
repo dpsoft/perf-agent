@@ -121,10 +121,10 @@ func TestGuideListsExactlyTheClaimableMetrics(t *testing.T) {
 	}
 }
 
-// readDocs is docs/mcp.md.
+// readDocs is docs/mcp-reference.md.
 func readDocs(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile("../../docs/mcp.md")
+	b, err := os.ReadFile("../../docs/mcp-reference.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func tableRow(docs, name string) []string {
 	return nil
 }
 
-// docs/mcp.md has a row for every capture failure code, whose retryable
+// docs/mcp-reference.md has a row for every capture failure code, whose retryable
 // cell starts with the code's default, and a row for every capture limit,
 // whose default cell starts with the server's default: neither table can
 // drift from the code.
@@ -160,12 +160,12 @@ func TestDocsListEveryCaptureCodeAndLimit(t *testing.T) {
 	for code, retryable := range capture.DefaultRetryable {
 		row := tableRow(docs, string(code))
 		if len(row) < 2 {
-			t.Errorf("docs/mcp.md has no row for the capture code `%s`", code)
+			t.Errorf("docs/mcp-reference.md has no row for the capture code `%s`", code)
 			continue
 		}
 		want := map[bool]string{true: "yes", false: "no"}[retryable]
 		if !strings.HasPrefix(row[0], want) {
-			t.Errorf("docs/mcp.md says `%s` is retryable %q, the code says %s", code, row[0], want)
+			t.Errorf("docs/mcp-reference.md says `%s` is retryable %q, the code says %s", code, row[0], want)
 		}
 	}
 
@@ -175,7 +175,7 @@ func TestDocsListEveryCaptureCodeAndLimit(t *testing.T) {
 		name := "Capture." + v.Type().Field(i).Name
 		row := tableRow(docs, name)
 		if len(row) < 1 {
-			t.Errorf("docs/mcp.md has no limits row for `%s`", name)
+			t.Errorf("docs/mcp-reference.md has no limits row for `%s`", name)
 			continue
 		}
 		first, _, _ := strings.Cut(row[0], " ")
@@ -184,18 +184,18 @@ func TestDocsListEveryCaptureCodeAndLimit(t *testing.T) {
 		case f.Type() == reflect.TypeFor[time.Duration]():
 			d, err := time.ParseDuration(first)
 			if err != nil || d != time.Duration(f.Int()) {
-				t.Errorf("docs/mcp.md gives `%s` the default %q, the server %v", name, row[0], time.Duration(f.Int()))
+				t.Errorf("docs/mcp-reference.md gives `%s` the default %q, the server %v", name, row[0], time.Duration(f.Int()))
 			}
 		default:
 			n, err := strconv.ParseInt(first, 10, 64)
 			if err != nil || n != f.Int() {
-				t.Errorf("docs/mcp.md gives `%s` the default %q, the server %d", name, row[0], f.Int())
+				t.Errorf("docs/mcp-reference.md gives `%s` the default %q, the server %d", name, row[0], f.Int())
 			}
 		}
 	}
 }
 
-// The docs' "What it does not do" names the exceptions to "no process
+// The reference's "What the server may do" names the exceptions to "no process
 // start, no raw system call", and the sources hold what they name.
 func TestDocsNameTheProcessExceptions(t *testing.T) {
 	docs := readDocs(t)
@@ -206,7 +206,7 @@ func TestDocsNameTheProcessExceptions(t *testing.T) {
 		}
 	}
 	if line == "" {
-		t.Fatal("docs/mcp.md has no network bullet")
+		t.Fatal("docs/mcp-reference.md has no network bullet")
 	}
 	// Each name the docs give, and the token the source holds it by.
 	type named struct{ doc, src string }

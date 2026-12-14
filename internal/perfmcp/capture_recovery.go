@@ -358,7 +358,7 @@ func (in intent) sameCapture(o intent) bool {
 		// The finals follow from the outputs, which check holds them to.
 		sameSettings(o.Settings, in.Settings) && slices.Equal(o.Outputs, in.Outputs) &&
 		o.Staging == in.Staging && o.ServerPID == in.ServerPID && o.ServerStart == in.ServerStart &&
-		once(o.StagingDev, in.StagingDev) && once(o.StagingIno, in.StagingIno) &&
+		once(o.StagingDev, in.StagingDev) && once(o.StagingIno, in.StagingIno) && once(uint64(o.StagingGen), uint64(in.StagingGen)) &&
 		(o.ReaperPID == 0 || in.ReaperPID == 0 || o.ReaperPID == in.ReaperPID && o.ReaperStart == in.ReaperStart) &&
 		(o.Heartbeat == nil || in.Heartbeat == nil || *o.Heartbeat == *in.Heartbeat) &&
 		(len(o.Files) == 0 || len(in.Files) == 0 || slices.Equal(o.Files, in.Files))

@@ -197,7 +197,7 @@ func readSmall(root *os.Root, name string, limit int64) ([]byte, fs.FileInfo, ui
 	if err == nil && int64(len(b)) > limit {
 		err = fmt.Errorf("%s is over %d bytes", name, limit)
 	}
-	return b, fi, fileGen(f), err
+	return b, fi, recordGen(f), err
 }
 
 // errNotRegular is a name that is a symbolic link or not a regular file.
@@ -372,13 +372,11 @@ func statWhy(fi fs.FileInfo, want fileIdentity) string {
 }
 
 // contentsMatch says why the open file is not the recorded one by what
-// only an open file shows, "" when it is: its inode generation, where
-// both it and the record have one, and its SHA-256.
+// only an open file shows, "" when it is: its inode generation, where the
+// record has one, and its SHA-256.
 func contentsMatch(f *os.File, want fileIdentity) (string, error) {
-	if want.Gen != 0 {
-		if g := fileGen(f); g != 0 && g != want.Gen {
-			return "a later file under the recorded inode number", nil
-		}
+	if why := genWhy(f, want.Gen); why != "" {
+		return why, nil
 	}
 	sum, err := hashFile(f)
 	if err != nil {

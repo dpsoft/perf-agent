@@ -193,6 +193,9 @@ type intent struct {
 	Staging    string `json:"staging"`
 	StagingDev uint64 `json:"staging_dev,string,omitzero"`
 	StagingIno uint64 `json:"staging_ino,string,omitzero"`
+	// StagingGen is the staging directory's inode generation, where the
+	// filesystem reports one.
+	StagingGen uint32 `json:"staging_gen,omitzero"`
 	// Token (128 random bits, hex) names the intent's temporaries.
 	Token       string `json:"token"`
 	ServerPID   int    `json:"server_pid,string"`
@@ -507,7 +510,7 @@ func (s *Server) writeNewFile(root *os.Root, name string, b []byte, op string) (
 	}
 	var id fileIdentity
 	if fi, serr := f.Stat(); serr == nil {
-		id = identityOfGen(name, fi, fileGen(f))
+		id = identityOfGen(name, fi, recordGen(f))
 		id.SHA256, serr = hashFile(f)
 		if err == nil {
 			err = serr
@@ -597,6 +600,12 @@ func (t *captureTxn) makeStaging() error {
 	}
 	st, _ := statOf(fi)
 	t.in.StagingDev, t.in.StagingIno = st.dev, st.ino
+	if df, err := t.ser.Open(t.in.Staging); err == nil {
+		if dfi, err := df.Stat(); err == nil && os.SameFile(fi, dfi) {
+			t.in.StagingGen = recordGen(df)
+		}
+		_ = df.Close()
+	}
 	if err := t.rewrite(); err != nil {
 		return err
 	}
@@ -755,7 +764,7 @@ func (t *captureTxn) validateOne(out, final string) (fileIdentity, error) {
 	if after, err := f.Stat(); err != nil || after.Size() != fi.Size() {
 		return fileIdentity{}, capture.Errorf(capture.CodePerfAgentFailed, "", "output %s changed while it was validated", out)
 	}
-	id := identityOfGen(final, fi, fileGen(f))
+	id := identityOfGen(final, fi, recordGen(f))
 	id.Staged, id.SHA256 = out, sum
 	return id, nil
 }
@@ -1105,6 +1114,20 @@ func (t *captureTxn) removeStagingDir(dir string) error {
 	if fi, err := sr.Stat("."); err != nil || !isStaging(fi) {
 		t.note("left", dir, "not the staging directory this capture created")
 		return err
+	}
+	// The device and inode can name a later directory; the generation
+	// read through the open root cannot.
+	if t.in.StagingGen != 0 {
+		df, err := sr.Open(".")
+		if err != nil {
+			return err
+		}
+		why := genWhy(df, t.in.StagingGen)
+		_ = df.Close()
+		if why != "" {
+			t.note("left", dir, "not the staging directory this capture created: "+why)
+			return nil
+		}
 	}
 	kept, err := t.emptyStaging(sr)
 	if err != nil || kept {

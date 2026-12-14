@@ -596,7 +596,7 @@ func main() {
 	// environment below, from ONE variable. Two copies that could disagree
 	// about which tier ran is how a profile ends up disclosing one thing and
 	// doing another.
-	timeline := gpu.NewTimeline(gpu.TimelineConfig{PCSampling: tier, Modules: store})
+	timeline := newTimeline(tier, store)
 	// Without a symbolizer the sampled launch stacks still arrive and are
 	// still accounted for, but every one of them degrades to no stack — the
 	// profile would then be honest and useless, all GPU time unattributed.
@@ -1393,4 +1393,13 @@ func settle(wait time.Duration, cancel func(), done <-chan struct{}, pressure <-
 			collect()
 		}
 	}
+}
+
+// newTimeline is the timeline this command joins into.
+func newTimeline(tier gpu.PCSamplingTier, store *gpu.ModuleStore) *gpu.Timeline {
+	return gpu.NewTimeline(gpu.TimelineConfig{
+		PCSampling:  tier,
+		Modules:     store,
+		LaunchCache: gpu.LaunchCacheConfig{MaxCapacity: gpu.DefaultLaunchCacheMaxCapacity},
+	})
 }

@@ -191,7 +191,7 @@ func New(cfg Config) (*Profiler, error) {
 	// would hold a second copy of every cubin and answer "no-module" for
 	// modules the first one holds.
 	store := gpu.NewModuleStore(gpu.ModuleStoreConfig{})
-	timeline := gpu.NewTimeline(gpu.TimelineConfig{PCSampling: cfg.PCSampling, Modules: store})
+	timeline := newTimeline(cfg.PCSampling, store)
 
 	var eager []int
 	if cfg.PID != 0 {
@@ -569,4 +569,13 @@ func (p *Profiler) UnwindTableStats() ehmaps.TrackerStats {
 		return ehmaps.TrackerStats{}
 	}
 	return p.consumer.UnwindTableStats()
+}
+
+// newTimeline is the timeline the profiler joins into.
+func newTimeline(tier gpu.PCSamplingTier, store *gpu.ModuleStore) *gpu.Timeline {
+	return gpu.NewTimeline(gpu.TimelineConfig{
+		PCSampling:  tier,
+		Modules:     store,
+		LaunchCache: gpu.LaunchCacheConfig{MaxCapacity: gpu.DefaultLaunchCacheMaxCapacity},
+	})
 }

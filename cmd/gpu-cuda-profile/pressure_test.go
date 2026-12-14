@@ -27,19 +27,35 @@ func TestAnAttachedRunDrainsOnTimelinePressure(t *testing.T) {
 // before the stop can be more than the ring holds. The wait for it drains on
 // pressure too.
 func TestTheTailDrainsOnPressureUntilTheConsumerStops(t *testing.T) {
-	pressure := make(chan struct{}, 1)
+	pressure := make(chan struct{})
+	drained := make(chan struct{})
 	done := make(chan struct{})
 	cancelled := false
 	cancel := func() {
 		cancelled = true
+		// The consumer stops only after the tail has taken its pressure
+		// signal and drained, so a settle that stops listening at cancel
+		// leaves the send waiting until the watchdog gives up.
 		go func() {
-			pressure <- struct{}{}
-			time.Sleep(100 * time.Millisecond)
-			close(done)
+			defer close(done)
+			select {
+			case pressure <- struct{}{}:
+			case <-time.After(5 * time.Second):
+				return
+			}
+			select {
+			case <-drained:
+			case <-time.After(5 * time.Second):
+			}
 		}()
 	}
 	drains := 0
-	settle(10*time.Millisecond, cancel, done, pressure, func() { drains++ })
+	settle(10*time.Millisecond, cancel, done, pressure, func() {
+		drains++
+		if drains == 1 {
+			close(drained)
+		}
+	})
 	if !cancelled {
 		t.Fatal("settle did not stop the consumer")
 	}

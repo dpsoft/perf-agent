@@ -133,6 +133,9 @@ test/debuginfod/sample/hello.debug
 go.work
 go.work.sum
 
+# Local build artifacts (blazesym link dir, TLA+ jar and TLC state)
+/.build/
+
 # Local design specs and plans; public design detail goes to issues
 docs/superpowers/
 

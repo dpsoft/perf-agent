@@ -402,6 +402,24 @@ jobs:
       - name: Run the shim concurrency tests under ThreadSanitizer
         run: make -C shim test-tsan
 
+  tla-models:
+    name: TLA+ models
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Downloads the pinned tla2tools jar, verifies its sha256 and runs TLC
+      # on every formal/tla/*.cfg. An invariant violation exits non-zero.
+      - name: Check the models with TLC
+        run: make tla
+
   shim:
     name: GPU shim (portability gate, ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}

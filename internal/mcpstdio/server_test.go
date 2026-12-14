@@ -635,8 +635,13 @@ func TestAPanicIsLoggedOncePerTool(t *testing.T) {
 	for i, tool := range []string{"boom", "boom", "boom2"} {
 		c.call(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, i+2, tool))
 	}
+	// Each first panic is logged from its own goroutine, so the two lines can
+	// land in either order: wait for both before counting.
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(log.String(), "tool=boom2") && time.Now().Before(deadline) {
+	for time.Now().Before(deadline) {
+		if got := log.String(); strings.Contains(got, "tool=boom ") && strings.Contains(got, "tool=boom2") {
+			break
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	got := log.String()

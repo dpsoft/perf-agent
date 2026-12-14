@@ -780,6 +780,7 @@ func main() {
 			drainEvery: *opt.drainEvery,
 			rediscover: rediscoverInterval(*opt.discover, *opt.rediscoverEvery),
 			shimPath:   shimPath,
+			pressure:   timeline.Pressure(),
 		}, collect)
 	} else {
 		// The sampler jitters each gap around the period so it cannot lock phase
@@ -861,9 +862,7 @@ func main() {
 	// tick rather than of an exit -- either way it is batched launches and
 	// executions, none of which carries a stack, so none of it needs a live
 	// process.
-	time.Sleep(500 * time.Millisecond)
-	cancel()
-	<-done
+	settle(500*time.Millisecond, cancel, done, timeline.Pressure(), collect)
 	// Release any launch still held for a sampled twin before the snapshot.
 	c.Flush()
 
@@ -1065,6 +1064,9 @@ type attachConfig struct {
 	// be work in service of an answer that cannot change.
 	rediscover time.Duration
 	shimPath   string
+	// pressure is the timeline's Pressure: it fires when a ring passes half
+	// full, so the run can drain before the ring starts evicting.
+	pressure <-chan struct{}
 }
 
 // rediscoverInterval is zero unless discovery is actually in use.
@@ -1198,6 +1200,12 @@ func profileAttached(c *gpuprobe.Consumer, targets []int, cfg attachConfig, coll
 			// skipped: they reach the sink when their twin arrives and land
 			// in the NEXT snapshot. Only the last one, where nothing more is
 			// coming, has to force the issue.
+			collect()
+		case <-cfg.pressure:
+			// A ring passed half full before the ticker fired. At about 33k
+			// kernels/s the 65536-entry execution ring fills inside the 2 s
+			// default interval, and every execution past it is evicted. The
+			// same rule as the ticker: drain, but do not Flush.
 			collect()
 		case <-rescan:
 			found, err := gpuprobe.ProcessesMappingShim(cfg.shimPath)
@@ -1360,4 +1368,29 @@ func (l *liveSet) close() {
 		_ = unix.Close(fd)
 	}
 	l.fds = nil
+}
+
+// settle waits for the tail of the run, stops the consumer and waits for it,
+// draining on pressure all the while: what the probes wrote before the stop
+// can be more than the timeline holds. Like the mid-run drains it does not
+// Flush; the caller does that once the consumer is done.
+func settle(wait time.Duration, cancel func(), done <-chan struct{}, pressure <-chan struct{}, collect func()) {
+	tail := time.After(wait)
+	for waiting := true; waiting; {
+		select {
+		case <-tail:
+			waiting = false
+		case <-pressure:
+			collect()
+		}
+	}
+	cancel()
+	for {
+		select {
+		case <-done:
+			return
+		case <-pressure:
+			collect()
+		}
+	}
 }

@@ -97,13 +97,20 @@ func TestEveryErrorCodeIsProducedOnce(t *testing.T) {
 			return failedCapture(t, jobOpts{}, map[string]any{"command": []any{w, "drop-dumpable-after", "500ms", "60s"}, "duration": "5s"}, nil)
 		},
 		capture.CodeOwnerMismatch: func(t *testing.T) string {
-			return failedCapture(t, jobOpts{}, map[string]any{"duration": "1s"}, func(e *jobEnv) {
-				dir := filepath.Join(e.profiles, defaultStdioCaptures)
-				if err := os.Mkdir(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				writeFixture(t, dir, ownerFile, []byte(`{"kind":"serve","format":1}`+"\n"))
-			})
+			// A serve server's capture directory, there before this stdio
+			// server starts, so that its start-up pass has read the .owner
+			// and the capture is refused when called. Written after the
+			// start, the pass may or may not see it, and the refusal comes
+			// either here or later from the job.
+			profiles := t.TempDir()
+			dir := filepath.Join(profiles, defaultStdioCaptures)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFixture(t, dir, ownerFile, []byte(`{"kind":"serve","format":1}`+"\n"))
+			e, c := newCapEnv(t, jobOpts{profiles: profiles})
+			e.waitRecovered()
+			return refused(t, c, "capture", map[string]any{"command": workloadCmd(t), "duration": "1s"})
 		},
 		capture.CodeBudget: func(t *testing.T) string {
 			_, c := newCapEnv(t, jobOpts{limits: func(l *Limits) { l.Capture.WindowCaptures = 1 }})

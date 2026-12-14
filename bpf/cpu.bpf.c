@@ -3,6 +3,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
+#include "followed.h"
 
 // Task state flags from linux/sched.h -> // https://github.com/torvalds/linux/blob/v6.1/include/linux/sched.h#L84
 #define TASK_INTERRUPTIBLE   0x00000001
@@ -110,6 +111,11 @@ static __always_inline u64 read_counter_delta(void *reader_map, void *prev_map, 
 // System-wide mode: when true, profile all processes; when false, use PID filter
 const volatile bool system_wide = false;
 
+// Follow mode (--follow-children): admit a task iff its TGID is in the
+// shared `followed` map, which userspace replaces with the tracker's map.
+// When false the existing PID check is unchanged.
+const volatile bool follow_mode = false;
+
 // Ring buffer for host-wide CPU stats
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -169,7 +175,8 @@ int BPF_PROG(handle_wakeup, struct task_struct *p)
     u32 tgid = BPF_CORE_READ(p, tgid);
     
     // Check if we should track this process
-    if (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid))
+    if (follow_mode ? !followed_has_task(p)
+                    : (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid)))
         return 0;
     
     // Skip kernel threads
@@ -193,7 +200,8 @@ int BPF_PROG(handle_wakeup_new, struct task_struct *p)
     u32 tgid = BPF_CORE_READ(p, tgid);
     
     // Check if we should track this process
-    if (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid))
+    if (follow_mode ? !followed_has_task(p)
+                    : (!system_wide && !bpf_map_lookup_elem(&pid_filter, &tgid)))
         return 0;
     
     // Skip kernel threads
@@ -259,7 +267,9 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
         // Single condition: track if not kernel thread AND (system-wide OR in filter)
         bool should_track = true;
         
-        if (system_wide) {
+        if (follow_mode) {
+            should_track = followed_has_task(prev);
+        } else if (system_wide) {
             u32 flags = BPF_CORE_READ(prev, flags);
             if (flags & PF_KTHREAD) {
                 should_track = false;

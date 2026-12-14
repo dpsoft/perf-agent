@@ -30,6 +30,7 @@
 // entry kernel stackmap for nothing would cost ~16 MB per attach.
 #define UNWIND_NO_SAMPLE_RINGBUF 1
 #include "unwind_common.h"
+#include "followed.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -58,6 +59,9 @@ char LICENSE[] SEC("license") = "GPL";
 // counter that could not go non-zero. Tier B defines the first four classes
 // and this is the kind that carries them.
 #define KIND_DROPPED        10
+// One granted worker's cumulative CUPTI health (gpu_health_v1), attached only
+// when the collector runs a --gpu-max-workers quota.
+#define KIND_HEALTH         11
 // KIND_MAX sizes the `dropped` and `stacks_missing` arrays below and bounds
 // count_drop / count_stack_missing. It is deliberately larger than the
 // highest kind in use: an array resize is an unavoidable map-layout change,
@@ -81,6 +85,7 @@ char LICENSE[] SEC("license") = "GPL";
 #define REC_SAMPLING_WINDOW 24
 #define REC_CONFIG         24
 #define REC_DROPPED        16
+#define REC_HEALTH         32
 
 #define MAX_RECORDS_PER_BATCH 64
 
@@ -207,6 +212,19 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } stacks_missing SEC(".maps");
+
+// Follow mode (--follow-children): the link has PID 0 and fires in every
+// process that maps the shim, so admission happens here, before any parking
+// or walking. A batch from a process outside the followed set is refused
+// and counted, which shows whether unrelated processes share the shim inode.
+const volatile bool follow_mode = false;
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} gpu_not_followed SEC(".maps");
 
 // ----- The walker's output map.
 //
@@ -353,6 +371,8 @@ static __always_inline __u32 record_size(__u32 kind)
         return REC_CONFIG;
     if (kind == KIND_DROPPED)
         return REC_DROPPED;
+    if (kind == KIND_HEALTH)
+        return REC_HEALTH;
     return 0;
 }
 
@@ -396,6 +416,8 @@ static __always_inline __u32 max_records(__u32 kind)
         return BATCH_CAP(REC_CONFIG);
     if (kind == KIND_DROPPED)
         return BATCH_CAP(REC_DROPPED);
+    if (kind == KIND_HEALTH)
+        return BATCH_CAP(REC_HEALTH);
     return 0;
 }
 
@@ -405,7 +427,7 @@ _Static_assert(1 <= BATCH_CAP(REC_LAUNCH_SAMPLED),
 // Every kind in use must be addressable in the drop arrays. A kind at or past
 // KIND_MAX is discarded by count_drop without being counted anywhere, which
 // is loss with no counter at all.
-_Static_assert(KIND_DROPPED < KIND_MAX,
+_Static_assert(KIND_HEALTH < KIND_MAX,
                "the highest kind must fit the dropped/stacks_missing arrays");
 
 // The two 24-byte records saturate MAX_RECORDS_PER_BATCH rather than the byte
@@ -674,6 +696,17 @@ static __always_inline void gpu_emit_plain(__u32 kind, __u32 count, __u64 seq,
 SEC("uprobe.multi")
 int gpu_usdt_batch(struct pt_regs *ctx)
 {
+    if (follow_mode) {
+        // Membership is the CUDA host process running the shim: current's
+        // exact generation, checked before any argument read.
+        if (!followed_has_task((struct task_struct *)bpf_get_current_task())) {
+            __u32 nf = 0;
+            __u64 *c = bpf_map_lookup_elem(&gpu_not_followed, &nf);
+            if (c)
+                (*c)++;
+            return 0;
+        }
+    }
     // The ABI pins its arguments: ptr, count, seq.
     __u64 ptr   = (__u64)PT_REGS_PARM1(ctx);
     __u64 count = (__u64)PT_REGS_PARM2(ctx);

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dpsoft/perf-agent/gpu"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/metrics"
 )
 
@@ -22,6 +23,25 @@ type Config struct {
 
 	// SystemWide enables system-wide profiling of all processes.
 	SystemWide bool
+
+	// FollowChildren also profiles every descendant of PID, including
+	// processes it starts during the capture.
+	FollowChildren bool
+
+	// GPUMaxWorkers, when set, caps how many followed workers this agent
+	// lets activate GPU profiling (--gpu-max-workers). Workers must run the
+	// shim in grant mode (PERFAGENT_GPU_ACTIVATION=grant); the rest stay
+	// dormant for life. Nil: no cap. Needs FollowChildren and EnableGPU.
+	GPUMaxWorkers *gpuquota.Limit
+	// GPUMaxWorkersLedger caps the records the quota ledger holds (1..65536,
+	// default 4096). See WithGPUMaxWorkersLedger.
+	GPUMaxWorkersLedger int
+	// GPUWorkerHealthTimeout is how long a granted worker may launch without
+	// a valid execution before it is reported unhealthy. Default 30 s.
+	GPUWorkerHealthTimeout time.Duration
+
+	gpuMaxWorkersPercent   bool // set by WithGPUMaxWorkersPercent
+	gpuMaxWorkersLedgerSet bool // set by WithGPUMaxWorkersLedger
 
 	// EnableCPUProfile enables CPU profiling with stack traces.
 	EnableCPUProfile bool
@@ -238,6 +258,47 @@ func WithPID(pid int) Option {
 }
 
 // WithSystemWide enables system-wide profiling.
+// WithGPUMaxWorkers lets at most n followed workers activate GPU profiling.
+// Needs WithFollowChildren and WithGPU, and workers that run the shim with
+// PERFAGENT_GPU_ACTIVATION=grant. See docs/gpu-injection.md.
+func WithGPUMaxWorkers(n int) Option {
+	return func(c *Config) {
+		c.GPUMaxWorkers = &gpuquota.Limit{Count: n}
+		c.gpuMaxWorkersPercent = false
+	}
+}
+
+// WithGPUMaxWorkersPercent lets percent% of the followed workers that ask
+// activate GPU profiling, rounded up and clamped to [min, max] (max 0: no
+// upper bound).
+func WithGPUMaxWorkersPercent(percent, minN, maxN int) Option {
+	return func(c *Config) {
+		c.GPUMaxWorkers = &gpuquota.Limit{Percent: percent, Min: minN, Max: maxN}
+		c.gpuMaxWorkersPercent = true
+	}
+}
+
+// WithGPUMaxWorkersLedger caps the quota ledger at n records (1..65536). A
+// ledger that cannot hold every worker already running fails startup.
+func WithGPUMaxWorkersLedger(n int) Option {
+	return func(c *Config) {
+		c.GPUMaxWorkersLedger = n
+		c.gpuMaxWorkersLedgerSet = true
+	}
+}
+
+// WithGPUWorkerHealthTimeout sets how long a granted worker may launch
+// kernels without a valid execution before it is reported unhealthy.
+func WithGPUWorkerHealthTimeout(d time.Duration) Option {
+	return func(c *Config) { c.GPUWorkerHealthTimeout = d }
+}
+
+// WithFollowChildren also profiles every descendant of the target PID,
+// including processes it starts during the capture.
+func WithFollowChildren() Option {
+	return func(c *Config) { c.FollowChildren = true }
+}
+
 func WithSystemWide() Option {
 	return func(c *Config) {
 		c.SystemWide = true

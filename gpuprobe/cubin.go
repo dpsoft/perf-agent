@@ -459,7 +459,8 @@ type cubinListener struct {
 	// pid mirrors Config.PID, exactly as enrollListener.pid does: a per-PID
 	// attach must not accept another process's modules, and the socket name
 	// is not PID-scoped and cannot be.
-	pid uint32
+	pid    uint32
+	serves admission // who this listener serves; see admissionFor
 	// dev and ino identify the shim image a peer must have mapped.
 	dev, ino uint64
 	// procRoot is "/proc" in production; tests point it at a fixture.
@@ -528,6 +529,7 @@ func buildCubinListener(cfg Config, sink cubinSink) (*cubinListener, error) {
 		addr:       addr,
 		sink:       sink,
 		pid:        uint32(cfg.PID),
+		serves:     admissionFor(cfg),
 		dev:        dev,
 		ino:        ino,
 		procRoot:   "/proc",
@@ -593,9 +595,8 @@ func (l *cubinListener) handle(conn *net.UnixConn) {
 				pid, uid, *l.requireUID))
 		return
 	}
-	if l.pid != 0 && pid != l.pid {
-		l.reject(conn, &l.stats.unauthorized,
-			fmt.Sprintf("pid %d (uid %d) is not the attached pid %d", pid, uid, l.pid))
+	if !l.serves.accept(pid) {
+		l.reject(conn, &l.stats.unauthorized, l.serves.why(pid, uid))
 		return
 	}
 	mapped, err := procMapsHaveInode(l.procRoot, pid, l.dev, l.ino)

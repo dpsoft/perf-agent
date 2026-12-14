@@ -64,10 +64,10 @@ NVCC ?= $(CUDA_HOME)/bin/nvcc
 # sm_86 is the RTX 3090 this adapter was proven on.
 CUDA_ARCH ?= sm_86
 
-CORE_SRC := core/batch.cc core/clock.cc core/cubin.cc core/cubinqueue.cc core/drain.cc core/enroll.cc core/sampler.cc
+CORE_SRC := core/activation.cc core/batch.cc core/clock.cc core/cubin.cc core/cubinqueue.cc core/drain.cc core/enroll.cc core/sampler.cc
 CORE_OBJ := $(CORE_SRC:.cc=.o)
 
-.PHONY: all test test-tsan check-cubin-defer check-cupti-guard nvidia nvidia-workload nvidia-concurrent clean
+.PHONY: all test test-tsan check-cubin-defer check-cupti-guard check-grant-dormant nvidia nvidia-workload nvidia-concurrent clean
 all: libperfagent-gpu-core.a
 
 libperfagent-gpu-core.a: $(CORE_OBJ)
@@ -214,6 +214,18 @@ libperfagent-gpu-fpless.so: stub/fpless_bridge.cc stub/stub.cc $(CORE_SRC)
 		-c stub/stub.cc -o stub/so_fpless_stub.o
 	$(CXX) $(CXXFLAGS) -g -pthread -fno-omit-frame-pointer -shared -o $@ \
 		stub/so_fpless_bridge.o stub/so_fpless_stub.o $(CORE_SRC)
+
+# Grant-mode dormancy on the real CUPTI adapter, without a GPU: a worker the
+# agent did not grant returns from InitializeInjection before CUPTI loads, so
+# libcupti is never mapped. Needs only the CUDA headers, like the adapter.
+perfagent-gpu-grant-host: stub/grant_host.cc
+	$(CXX) $(CXXFLAGS) -o $@ stub/grant_host.cc -ldl
+
+check-grant-dormant: libperfagent-gpu-nvidia.so perfagent-gpu-grant-host
+	PERFAGENT_GPU_ACTIVATION=grant ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=none --expect=no-listener
+	PERFAGENT_GPU_ACTIVATION=grant ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=D --expect=denied
+	PERFAGENT_GPU_ACTIVATION=grant PERFAGENT_GPU_ENROLL_TIMEOUT_MS=300 ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=silent --expect=timeout
+	env -u PERFAGENT_GPU_ACTIVATION ./perfagent-gpu-grant-host ./libperfagent-gpu-nvidia.so --serve=none --expect=n/a
 
 perfagent-gpu-dlopen-host: stub/dlopen_host.cc
 	$(CXX) $(CXXFLAGS) -g -fno-omit-frame-pointer -fasynchronous-unwind-tables \
@@ -462,7 +474,7 @@ check-cupti-guard: nvidia/cupti_guard_test.cc nvidia/cupti_guard.h core/callguar
 # _Static_asserts are the test. Compiling it only as C++ leaves the C11 spelling
 # unguarded -- which is how the header's validity broke earlier in this branch,
 # when a C++ translation unit included it for the first time.
-test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc core/cubinqueue_test.cc core/drain_test.cc core/pcdrain_test.cc core/burst_test.cc core/callguard_test.cc core/tickplan_test.cc core/pctier_test.cc core/nvperfpin_test.cc core/enroll_test.cc core/usdt_abi_test.c core/sampler_test.cc core/probe_args_test.cc stub/probe_order_test.cc stub/pc_tier_test.cc stub/stub.cc $(CORE_SRC)
+test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc core/cubinqueue_test.cc core/drain_test.cc core/pcdrain_test.cc core/burst_test.cc core/callguard_test.cc core/tickplan_test.cc core/pctier_test.cc core/nvperfpin_test.cc core/enroll_test.cc core/activation_test.cc core/health_test.cc core/health.h core/usdt_abi_test.c core/sampler_test.cc core/probe_args_test.cc stub/probe_order_test.cc stub/pc_tier_test.cc stub/stub.cc $(CORE_SRC)
 	$(CXX) -std=c++17 -pthread -I core -o /tmp/batch_test core/batch_test.cc core/batch.cc && /tmp/batch_test
 	$(CXX) -std=c++17 -I core -o /tmp/clock_test core/clock_test.cc core/clock.cc && /tmp/clock_test
 	$(CXX) -std=c++17 -pthread -I core -o /tmp/drain_test core/drain_test.cc core/drain.cc && /tmp/drain_test
@@ -473,6 +485,8 @@ test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc
 	$(CXX) -std=c++17 -Wall -Werror -I core -o /tmp/pctier_test core/pctier_test.cc && /tmp/pctier_test
 	$(CXX) -std=c++17 -Wall -Werror -I core -o /tmp/nvperfpin_test core/nvperfpin_test.cc && /tmp/nvperfpin_test
 	$(CXX) -std=c++17 -pthread -I core -o /tmp/enroll_test core/enroll_test.cc core/enroll.cc && /tmp/enroll_test
+	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/health_test core/health_test.cc && /tmp/health_test
+	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/activation_test core/activation_test.cc core/activation.cc core/enroll.cc && /tmp/activation_test
 	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/cubin_test core/cubin_test.cc core/cubin.cc core/enroll.cc && /tmp/cubin_test
 	$(CXX) -std=c++17 -Wall -Werror -pthread -I core -o /tmp/cubinqueue_test core/cubinqueue_test.cc core/cubinqueue.cc && /tmp/cubinqueue_test
 	$(CC) -std=c11 -Wall -Werror -I core -o /tmp/usdt_abi_test core/usdt_abi_test.c && /tmp/usdt_abi_test
@@ -498,7 +512,9 @@ test: check-cubin-defer core/batch_test.cc core/clock_test.cc core/cubin_test.cc
 # increments a plain `long` under the guard, which comes out right on most runs
 # even with the exclusion removed. Only the sanitizer proves the guard actually
 # excludes -- and the guard is the whole of issue #99's fix.
-test-tsan: core/batch_test.cc core/batch.cc core/batch.h core/sampler_test.cc core/sampler.cc core/sampler.h core/cubinqueue_test.cc core/cubinqueue.cc core/cubinqueue.h core/callguard_test.cc core/callguard.h
+test-tsan: core/health_test.cc core/health.h core/batch_test.cc core/batch.cc core/batch.h core/sampler_test.cc core/sampler.cc core/sampler.h core/cubinqueue_test.cc core/cubinqueue.cc core/cubinqueue.h core/callguard_test.cc core/callguard.h
+	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \
+		-o /tmp/health_test_tsan core/health_test.cc && /tmp/health_test_tsan
 	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \
 		-o /tmp/batch_test_tsan core/batch_test.cc core/batch.cc && /tmp/batch_test_tsan
 	$(TSAN_CXX) -std=c++17 -g -O1 -fsanitize=thread -pthread -I core \

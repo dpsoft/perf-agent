@@ -79,6 +79,19 @@ struct gpu_dropped_v1 {
     uint8_t  _pad[7];
 };
 
+// One granted worker's CUPTI health, cumulative since its CUPTI init, for the
+// --gpu-max-workers report. Emitted only by a worker that was granted in
+// grant mode (never by an always-mode, legacy or dormant one), right after
+// CUPTI init, then whenever a counter changes and every 5 s regardless, so a
+// collector that attaches late or replaces another still receives it. All
+// four counters only grow.
+struct gpu_health_v1 {
+    uint64_t ctx_enable_failed; // contexts whose activity enable failed
+    uint64_t ctx_enabled;       // contexts whose activity enable succeeded
+    uint64_t execs;             // kernel execution records decoded
+    uint64_t zero_time_execs;   // of those, start or end timestamp 0
+};
+
 // The classes gpu_dropped_v1.klass may carry.
 //
 // The record has been in this header since Phase 3 with no enum beside it and
@@ -219,6 +232,11 @@ GPU_STATIC_ASSERT(sizeof(struct gpu_dropped_v1) == 16, "gpu_dropped_v1 layout");
 GPU_STATIC_ASSERT(offsetof(struct gpu_dropped_v1, count) == 0, "dropped count leads");
 GPU_STATIC_ASSERT(offsetof(struct gpu_dropped_v1, klass) == 8, "dropped klass position");
 GPU_STATIC_ASSERT(GPU_DROP_CLASS_INVALID == 0, "class 0 is reserved for an unset klass");
+GPU_STATIC_ASSERT(sizeof(struct gpu_health_v1) == 32, "gpu_health_v1 layout");
+GPU_STATIC_ASSERT(offsetof(struct gpu_health_v1, ctx_enable_failed) == 0, "health enable_failed leads");
+GPU_STATIC_ASSERT(offsetof(struct gpu_health_v1, ctx_enabled) == 8, "health enabled position");
+GPU_STATIC_ASSERT(offsetof(struct gpu_health_v1, execs) == 16, "health execs position");
+GPU_STATIC_ASSERT(offsetof(struct gpu_health_v1, zero_time_execs) == 24, "health zero_time position");
 GPU_STATIC_ASSERT(offsetof(struct gpu_pc_sample_batch_v1, cubin_crc) == 0, "cubin_crc leads");
 GPU_STATIC_ASSERT(offsetof(struct gpu_module_load_v1, cubin_crc) == 0, "cubin_crc leads");
 GPU_STATIC_ASSERT(sizeof(struct gpu_launch_sampled_v1) == 56, "gpu_launch_sampled_v1 layout");

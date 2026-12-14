@@ -5,8 +5,10 @@ import (
 	"io"
 	"os"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/profile"
 	"github.com/dpsoft/perf-agent/symbolize"
@@ -31,22 +33,28 @@ type OffCPUProfiler struct {
 // When false, kernel-stack capture is fully bypassed at sample time.
 // kernelSym symbolizes the per-sample kernel IPs; pass
 // symbolize.NoopKernelSymbolizer{} when kernelStacks is false.
-func NewOffCPUProfilerWithHooks(pid int, systemWide bool, cpus []uint, tags []string, hooks *Hooks, labels map[string]string, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*OffCPUProfiler, error) {
+//
+// follow, when non-nil, is follow mode (see newSession).
+func NewOffCPUProfilerWithHooks(pid int, systemWide bool, cpus []uint, tags []string, hooks *Hooks, labels map[string]string, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool, follow *proctree.Tracker) (*OffCPUProfiler, error) {
 	if !systemWide && pid <= 0 {
 		return nil, fmt.Errorf("dwarfagent: pid must be > 0 when systemWide=false")
 	}
-	objs, err := profile.LoadOffCPUDwarf(systemWide, kernelStacks)
+	var followed *ebpf.Map
+	if follow != nil {
+		followed = follow.Map()
+	}
+	objs, err := profile.LoadOffCPUDwarf(systemWide, kernelStacks, followed)
 	if err != nil {
 		return nil, fmt.Errorf("load offcpu_dwarf: %w", err)
 	}
-	if !systemWide {
+	if !systemWide && follow == nil {
 		if err := objs.AddPID(uint32(pid)); err != nil {
 			_ = objs.Close()
 			return nil, fmt.Errorf("add pid to filter: %w", err)
 		}
 	}
 
-	sess, err := newSession(objs, pid, systemWide, cpus, tags, "dwarfagent (offcpu)", hooks, ModeEager, labels, nil, sym, kernelSym)
+	sess, err := newSession(objs, pid, systemWide, cpus, tags, "dwarfagent (offcpu)", hooks, ModeEager, labels, nil, sym, kernelSym, follow)
 	if err != nil {
 		_ = objs.Close()
 		return nil, err
@@ -74,7 +82,7 @@ func NewOffCPUProfilerWithHooks(pid int, systemWide bool, cpus []uint, tags []st
 // Callers should NOT call Close on an OffCPUProfiler they received
 // as (nil, err).
 func NewOffCPUProfiler(pid int, systemWide bool, cpus []uint, tags []string, labels map[string]string, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*OffCPUProfiler, error) {
-	return NewOffCPUProfilerWithHooks(pid, systemWide, cpus, tags, nil, labels, sym, kernelSym, kernelStacks)
+	return NewOffCPUProfilerWithHooks(pid, systemWide, cpus, tags, nil, labels, sym, kernelSym, kernelStacks, nil)
 }
 
 // aggregateOffCPUSample is the off-CPU-specific ringbuf aggregator:

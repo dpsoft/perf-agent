@@ -127,12 +127,33 @@ static void dropped(void)
     CHECK(GPU_DROP_CLASS_MAX == 4);
 }
 
+// gpu_health_v1 carries one granted worker's cumulative CUPTI health to the
+// worker-quota report. internal/gpuabi.DecodeHealth reads its four counters
+// at 0, 8, 16 and 24 by hard-coded offset.
+static void health(void)
+{
+    struct gpu_health_v1 h;
+    memset(&h, 0, sizeof(h));
+    h.ctx_enable_failed = 0x0101010101010101ull;
+    h.ctx_enabled = 0x0202020202020202ull;
+    h.execs = 0x0303030303030303ull;
+    h.zero_time_execs = 0x0404040404040404ull;
+
+    const unsigned char *b = (const unsigned char *)&h;
+    CHECK(sizeof(h) == 32);
+    CHECK(rd64(b + 0) == 0x0101010101010101ull);
+    CHECK(rd64(b + 8) == 0x0202020202020202ull);
+    CHECK(rd64(b + 16) == 0x0303030303030303ull);
+    CHECK(rd64(b + 24) == 0x0404040404040404ull);
+}
+
 int main(void)
 {
     stall_reason_map();
     sampling_window();
     config();
     dropped();
+    health();
     if (failures) {
         fprintf(stderr, "usdt_abi_test: %d failure(s)\n", failures);
         return 1;

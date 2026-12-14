@@ -8,9 +8,23 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
+
+type cpuFollowedKey struct {
+	_       structs.HostLayout
+	Tgid    uint32
+	Pad     uint32
+	StartNs uint64
+}
+
+type cpuFollowedVal struct {
+	_           structs.HostLayout
+	CreatorTgid uint32
+	ExecRev     uint32
+}
 
 // Names of all BPF objects in the ELF.
 //
@@ -19,6 +33,7 @@ const (
 	cpuMapCacheMissesReader     = "cache_misses_reader"
 	cpuMapCpuCyclesReader       = "cpu_cycles_reader"
 	cpuMapCpuInstructionsReader = "cpu_instructions_reader"
+	cpuMapFollowed              = "followed"
 	cpuMapHwCountersEnabled     = "hw_counters_enabled"
 	cpuMapLastSeen              = "last_seen"
 	cpuMapPidFilter             = "pid_filter"
@@ -31,6 +46,7 @@ const (
 	cpuProgHandleSwitch         = "handle_switch"
 	cpuProgHandleWakeup         = "handle_wakeup"
 	cpuProgHandleWakeupNew      = "handle_wakeup_new"
+	cpuVarFollowMode            = "follow_mode"
 	cpuVarSystemWide            = "system_wide"
 )
 
@@ -88,6 +104,7 @@ type cpuMapSpecs struct {
 	CacheMissesReader     *ebpf.MapSpec `ebpf:"cache_misses_reader"`
 	CpuCyclesReader       *ebpf.MapSpec `ebpf:"cpu_cycles_reader"`
 	CpuInstructionsReader *ebpf.MapSpec `ebpf:"cpu_instructions_reader"`
+	Followed              *ebpf.MapSpec `ebpf:"followed"`
 	HwCountersEnabled     *ebpf.MapSpec `ebpf:"hw_counters_enabled"`
 	LastSeen              *ebpf.MapSpec `ebpf:"last_seen"`
 	PidFilter             *ebpf.MapSpec `ebpf:"pid_filter"`
@@ -103,6 +120,7 @@ type cpuMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cpuVariableSpecs struct {
+	FollowMode *ebpf.VariableSpec `ebpf:"follow_mode"`
 	SystemWide *ebpf.VariableSpec `ebpf:"system_wide"`
 }
 
@@ -129,6 +147,7 @@ type cpuMaps struct {
 	CacheMissesReader     *ebpf.Map `ebpf:"cache_misses_reader"`
 	CpuCyclesReader       *ebpf.Map `ebpf:"cpu_cycles_reader"`
 	CpuInstructionsReader *ebpf.Map `ebpf:"cpu_instructions_reader"`
+	Followed              *ebpf.Map `ebpf:"followed"`
 	HwCountersEnabled     *ebpf.Map `ebpf:"hw_counters_enabled"`
 	LastSeen              *ebpf.Map `ebpf:"last_seen"`
 	PidFilter             *ebpf.Map `ebpf:"pid_filter"`
@@ -145,6 +164,7 @@ func (m *cpuMaps) Close() error {
 		m.CacheMissesReader,
 		m.CpuCyclesReader,
 		m.CpuInstructionsReader,
+		m.Followed,
 		m.HwCountersEnabled,
 		m.LastSeen,
 		m.PidFilter,
@@ -161,6 +181,7 @@ func (m *cpuMaps) Close() error {
 //
 // It can be passed to loadCpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cpuVariables struct {
+	FollowMode *ebpf.Variable `ebpf:"follow_mode"`
 	SystemWide *ebpf.Variable `ebpf:"system_wide"`
 }
 

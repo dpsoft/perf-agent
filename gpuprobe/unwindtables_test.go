@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dpsoft/perf-agent/internal/proctree"
 )
 
 // fakeRegistrar stands in for ehmapsRegistrar. The real one compiles CFI and
@@ -37,6 +39,10 @@ func (f *fakeRegistrar) blockFrom() chan struct{} {
 	f.gate = g
 	f.mu.Unlock()
 	return g
+}
+
+func (f *fakeRegistrar) RegisterFenced(pid uint32, e proctree.Epoch, owners *proctree.Owners) (int, error) {
+	return f.Register(pid)
 }
 
 func (f *fakeRegistrar) Register(pid uint32) (int, error) {

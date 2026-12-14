@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"time"
 	"unsafe"
 
@@ -19,6 +21,7 @@ type CPUUsageCollector struct {
 	reader       *ringbuf.Reader
 	metrics      map[uint32]*PidMetrics
 	lastPollTime time.Time
+	root         uint32 // the followed root, in follow mode
 }
 
 type CpuStat struct {
@@ -174,6 +177,25 @@ func (c *CPUUsageCollector) Close() error {
 		return c.reader.Close()
 	}
 	return nil
+}
+
+// PrintMetricsRootFirst prints a targeted capture's per-PID blocks with
+// root first and the rest in PID order: in follow mode a targeted capture
+// holds the root and every followed descendant.
+func (c *CPUUsageCollector) PrintMetricsRootFirst(root uint32) {
+	metrics := c.GetAllMetrics()
+	if len(metrics) == 0 {
+		fmt.Println("\nNo PMU metrics collected")
+		return
+	}
+	pids := slices.Sorted(maps.Keys(metrics))
+	if i := slices.Index(pids, root); i > 0 {
+		pids = append(append([]uint32{root}, pids[:i]...), pids[i+1:]...)
+	}
+	for _, pid := range pids {
+		fmt.Printf("\n=== PMU Metrics (PID: %d) ===\n", pid)
+		printSinglePIDMetrics(metrics[pid])
+	}
 }
 
 // PrintMetrics prints PMU metrics
@@ -353,6 +375,7 @@ func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
 // GetSnapshot returns a metrics snapshot for export.
 func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapshot {
 	snapshot := metrics.NewMetricsSnapshot(systemWide)
+	snapshot.Root = c.root
 
 	for pid, m := range c.metrics {
 		pm := &metrics.ProcessMetrics{

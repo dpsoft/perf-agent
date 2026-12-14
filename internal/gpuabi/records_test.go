@@ -380,3 +380,21 @@ func TestAQuietPromiseSurvivesOnAClosedWindow(t *testing.T) {
 		t.Fatalf("quiet promise lost: got %d, want 950", w.NextStartDeltaMs)
 	}
 }
+
+func TestHealthRecordDecodes(t *testing.T) {
+	b := make([]byte, SizeHealth)
+	binary.LittleEndian.PutUint64(b[0:], 1)
+	binary.LittleEndian.PutUint64(b[8:], 2)
+	binary.LittleEndian.PutUint64(b[16:], 3)
+	binary.LittleEndian.PutUint64(b[24:], 4)
+	h, err := DecodeHealth(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h != (Health{EnableFailed: 1, Enabled: 2, Execs: 3, ZeroTimeExecs: 4}) {
+		t.Fatalf("decoded %+v", h)
+	}
+	if _, err := DecodeHealth(b[:SizeHealth-1]); err != ErrShortRecord {
+		t.Fatalf("short record: err = %v", err)
+	}
+}

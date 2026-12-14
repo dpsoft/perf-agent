@@ -1,11 +1,15 @@
 package dwarfagent
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
+	"github.com/dpsoft/perf-agent/unwind/interp"
 )
 
 // fakeEnroller stands in for *interp.Set: it recognises the PIDs in claim,
@@ -19,6 +23,9 @@ type fakeEnroller struct {
 	entered chan uint32
 	release chan struct{}
 	called  chan uint32
+	// fail makes EnrollFenced report a real error for that PID.
+	fail      map[uint32]bool
+	retryHook func(uint32, error)
 }
 
 func newFakeEnroller(claim ...uint32) *fakeEnroller {
@@ -29,7 +36,7 @@ func newFakeEnroller(claim ...uint32) *fakeEnroller {
 	return f
 }
 
-func (f *fakeEnroller) Enroll(pid uint32, _ func(string, ...any)) bool {
+func (f *fakeEnroller) EnrollFenced(pid uint32, _ interp.Fence, _ func(string, ...any)) interp.EnrollResult {
 	if f.entered != nil {
 		f.entered <- pid
 		<-f.release
@@ -37,9 +44,19 @@ func (f *fakeEnroller) Enroll(pid uint32, _ func(string, ...any)) bool {
 	f.mu.Lock()
 	f.enrolls = append(f.enrolls, pid)
 	ok := f.claim[pid]
+	var err error
+	if f.fail[pid] {
+		err = errors.New("unsupported build")
+	}
 	f.mu.Unlock()
 	f.called <- pid
-	return ok
+	return interp.EnrollResult{Recognised: ok || err != nil, Err: err}
+}
+
+func (f *fakeEnroller) SetRetryFailureHook(fn func(uint32, error)) {
+	f.mu.Lock()
+	f.retryHook = fn
+	f.mu.Unlock()
 }
 
 func (f *fakeEnroller) Detach(pid uint32, _ func(string, ...any)) {
@@ -228,5 +245,209 @@ func TestLazyInterpNilIsNoop(t *testing.T) {
 	l.close()
 	if l.recognisedAny() {
 		t.Fatal("nil enroller recognised something")
+	}
+}
+
+// followFence wires l to a real Owners the way follow mode does.
+func followFence(l *lazyInterp, o *proctree.Owners) {
+	l.setFence(func(pid uint32) (interp.Fence, proctree.Epoch, bool) {
+		_, e, ok := o.Current(pid)
+		if !ok {
+			return nil, 0, false
+		}
+		return func(publish func() error) (bool, error) { return o.Fenced(pid, e, publish) }, e, true
+	})
+	l.setFenced(o.Fenced)
+}
+
+// The old owner's worker must not erase a newer owner's state: its
+// post-enrolment detach runs under its own epoch, which the transition
+// retired.
+func TestForgetDuringEnrolDoesNotEraseANewerOwner(t *testing.T) {
+	const pid = 7
+	g1, g2 := proctree.Gen{TGID: pid, StartNS: 1}, proctree.Gen{TGID: pid, StartNS: 2}
+	cur := g1
+	var cmu sync.Mutex
+	o := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) {
+		cmu.Lock()
+		defer cmu.Unlock()
+		return cur, true, nil
+	})
+	if _, _, err := o.Adopt(g1, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeEnroller(pid)
+	f.entered, f.release = make(chan uint32, 1), make(chan struct{})
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	followFence(l, o)
+
+	l.sampled(pid)
+	<-f.entered // the old owner's enrolment is in flight
+	cmu.Lock()
+	cur = g2
+	cmu.Unlock()
+	if _, _, err := o.Adopt(g2, func() { l.forget(pid) }); err != nil {
+		t.Fatal(err)
+	}
+	close(f.release)
+	waitEnroll(t, f, pid)
+	time.Sleep(20 * time.Millisecond) // let the worker finish its post-enrol step
+
+	f.entered = nil
+	l.sampled(pid) // the new owner's first sample
+	waitEnroll(t, f, pid)
+	time.Sleep(20 * time.Millisecond)
+	if _, detaches := f.counts(); len(detaches) != 0 {
+		t.Fatalf("the old owner's worker detached the PID %d time(s) under the new owner", len(detaches))
+	}
+}
+
+func TestInterpFailureReachesTheHookOnce(t *testing.T) {
+	const pid = 9
+	f := newFakeEnroller()
+	f.fail = map[uint32]bool{pid: true}
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	var failures atomic.Int32
+	l.setFailure(func() { failures.Add(1) })
+	l.sampled(pid)
+	waitEnroll(t, f, pid)
+	time.Sleep(20 * time.Millisecond)
+	if n := failures.Load(); n != 1 {
+		t.Fatalf("a first-attempt failure reached the hook %d times, want 1", n)
+	}
+	f.mu.Lock()
+	hook := f.retryHook
+	f.mu.Unlock()
+	if hook == nil {
+		t.Fatal("the Set's retry-failure hook was not wired")
+	}
+	hook(pid, errors.New("retry failed"))
+	if n := failures.Load(); n != 2 {
+		t.Fatalf("a retry failure reached the hook %d times in total, want 2", n)
+	}
+}
+
+func TestUnadmittedPIDIsNotOffered(t *testing.T) {
+	f := newFakeEnroller(5)
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	l.setAdmit(func(pid uint32) bool { return pid != 5 })
+	l.sampled(5)
+	time.Sleep(20 * time.Millisecond)
+	if enrolls, _ := f.counts(); len(enrolls) != 0 {
+		t.Fatal("a PID the owner does not admit was enrolled")
+	}
+}
+
+func TestForgetIsBookkeepingOnly(t *testing.T) {
+	f := newFakeEnroller(5)
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	l.sampled(5)
+	waitEnroll(t, f, 5)
+	time.Sleep(20 * time.Millisecond)
+	l.forget(5)
+	if _, detaches := f.counts(); len(detaches) != 0 {
+		t.Fatal("forget detached; the detach callback owns that")
+	}
+	l.mu.Lock()
+	_, seen := l.pids[5]
+	l.mu.Unlock()
+	if seen {
+		t.Fatal("forget left the PID recorded")
+	}
+}
+
+func TestPIDDetachToleratesNilParts(t *testing.T) {
+	detach := newPIDDetach(nil, nil, nil, nil, t.Logf)
+	detach(5) // must not panic
+}
+
+// Two transitions while one enrolment is blocked: the in-flight marker must
+// survive both, so the stale worker cannot write a final state over the
+// latest owner, whose next sample must really enrol it.
+func TestRepeatedTransitionsKeepTheInFlightMarker(t *testing.T) {
+	const pid = 7
+	gens := []proctree.Gen{{TGID: pid, StartNS: 1}, {TGID: pid, StartNS: 2}, {TGID: pid, StartNS: 3}}
+	cur := gens[0]
+	var cmu sync.Mutex
+	o := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) {
+		cmu.Lock()
+		defer cmu.Unlock()
+		return cur, true, nil
+	})
+	if _, _, err := o.Adopt(gens[0], func() {}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeEnroller(pid)
+	f.entered, f.release = make(chan uint32, 1), make(chan struct{})
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	followFence(l, o)
+
+	l.sampled(pid)
+	<-f.entered
+	for _, g := range gens[1:] { // two transitions while discovery is blocked
+		cmu.Lock()
+		cur = g
+		cmu.Unlock()
+		if _, _, err := o.Adopt(g, func() { l.forget(pid) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.sampled(pid) // a sample of the latest owner before the stale worker finishes
+	close(f.release)
+	waitEnroll(t, f, pid)
+	time.Sleep(20 * time.Millisecond)
+
+	f.entered = nil
+	l.sampled(pid)
+	waitEnroll(t, f, pid) // the latest owner is really enrolled
+	if enrolls, _ := f.counts(); len(enrolls) != 2 {
+		t.Fatalf("EnrollFenced ran %d times, want 2 (the stale attempt and the latest owner)", len(enrolls))
+	}
+}
+
+// A sample's admission check takes the owner lock, and an owner transition
+// holds that lock while its detach calls forget, which takes the lazy lock.
+// The admission must not run under the lazy lock, or the two deadlock.
+func TestAdmissionDoesNotDeadlockWithATransitionsForget(t *testing.T) {
+	const pid = 7
+	g := proctree.Gen{TGID: pid, StartNS: 1}
+	o := proctree.NewOwners(func(uint32) (proctree.Gen, bool, error) { return g, true, nil })
+	if _, _, err := o.Adopt(g, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeEnroller(pid)
+	l := newLazyInterp(f, t.Logf)
+	defer l.close()
+	inAdmit := make(chan struct{})
+	var once sync.Once
+	l.setAdmit(func(p uint32) bool {
+		once.Do(func() { close(inAdmit) })
+		_, _, ok := o.Current(p) // the owner lock
+		return ok
+	})
+
+	done := make(chan struct{}, 2)
+	go func() { // the transition: holds the owner lock, then forgets
+		_, _, _ = o.Refresh(g, func() {
+			<-inAdmit
+			l.forget(pid)
+		})
+		done <- struct{}{}
+	}()
+	go func() {
+		l.sampled(pid)
+		done <- struct{}{}
+	}()
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("a sample's admission and a transition's forget deadlocked")
+		}
 	}
 }

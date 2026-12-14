@@ -27,10 +27,12 @@ import (
 	"github.com/dpsoft/perf-agent/gpuprobe"
 	"github.com/dpsoft/perf-agent/gpuprofile"
 	"github.com/dpsoft/perf-agent/internal/flamegraph"
+	"github.com/dpsoft/perf-agent/internal/gpuquota"
 	"github.com/dpsoft/perf-agent/internal/k8slabels"
 	"github.com/dpsoft/perf-agent/internal/nspid"
 	"github.com/dpsoft/perf-agent/internal/perfdata"
 	"github.com/dpsoft/perf-agent/internal/perfevent"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/metrics"
 	"github.com/dpsoft/perf-agent/offcpu"
 	"github.com/dpsoft/perf-agent/pprof"
@@ -38,6 +40,7 @@ import (
 	"github.com/dpsoft/perf-agent/symbolize"
 	"github.com/dpsoft/perf-agent/symbolize/debuginfod"
 	"github.com/dpsoft/perf-agent/unwind/dwarfagent"
+	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 	"github.com/dpsoft/perf-agent/unwind/procmap"
 )
 
@@ -104,8 +107,151 @@ type Agent struct {
 	// /debug/pprof. nil when WithMetricsListen wasn't used.
 	metricsSrv *metricsServer
 
+	// Follow mode (--follow-children). followSrc is the data source handed
+	// to every profiler; followCtl is its lifecycle control. They are kept
+	// apart so tests can drive the control without a tracker.
+	followSrc          *proctree.Tracker
+	followCtl          followControl
+	followFreezeErrors uint64
+	followRoot         uint32 // the followed root's host PID
+
+	// gpuStop is the GPU profiler's Stop, set when GPU profiling runs.
+	gpuStop func()
+	// gpuQuotaReport is the GPU profiler's final --gpu-max-workers report,
+	// read after it closed; set when GPU profiling runs.
+	gpuQuotaReport func() *gpuquota.Report
+
 	mu      sync.Mutex
 	started bool
+}
+
+// pmuPrinter is the console output of the PMU monitor.
+type pmuPrinter interface {
+	PrintMetrics(systemWide, perPID bool)
+	PrintMetricsRootFirst(root uint32)
+}
+
+// printPMU prints PMU metrics to the console. In follow mode the root comes
+// first and its descendants after it in PID order; otherwise the output is
+// the targeted or system-wide one.
+func (a *Agent) printPMU(p pmuPrinter) {
+	if a.config.FollowChildren && a.followRoot != 0 {
+		p.PrintMetricsRootFirst(a.followRoot)
+		return
+	}
+	p.PrintMetrics(a.config.SystemWide, a.config.PerPID)
+}
+
+// unwindTableStatser is a profiler that keeps per-process unwind tables.
+type unwindTableStatser interface {
+	UnwindTableStats() ehmaps.TrackerStats
+}
+
+var (
+	_ unwindTableStatser = dwarfProfilerAdapter{}
+	_ unwindTableStatser = dwarfOffCPUProfilerAdapter{}
+	_ unwindTableStatser = (*gpuprofile.Profiler)(nil)
+)
+
+// followControl is the follow tracker's lifecycle, as the agent drives it.
+type followControl interface {
+	Run()
+	Freeze() error
+	Close() error
+	Report() proctree.Report
+}
+
+type followHandle struct {
+	src *proctree.Tracker
+	ctl followControl
+}
+
+// Seams for tests.
+var (
+	startFollow = func(cfg proctree.Config) (followHandle, error) {
+		t, err := proctree.Start(cfg)
+		if err != nil {
+			return followHandle{}, err
+		}
+		return followHandle{src: t, ctl: t}, nil
+	}
+	inInitPIDNamespace = proctree.InInitPIDNamespace
+)
+
+// startFollowing starts the follow tracker for hostPID. It needs the host
+// PID namespace: the kernel set is keyed by host TGIDs.
+func (a *Agent) startFollowing(hostPID int) error {
+	inHost, err := inInitPIDNamespace()
+	if err != nil {
+		return fmt.Errorf("--follow-children: check the PID namespace: %w", err)
+	}
+	if !inHost {
+		return errors.New("--follow-children needs the host PID namespace (hostPID)")
+	}
+	h, err := startFollow(proctree.Config{RootTGID: uint32(hostPID), Logf: log.Printf}) //nolint:gosec // a resolved host PID
+	if err != nil {
+		return fmt.Errorf("resolve target pid: %w", err)
+	}
+	a.followSrc, a.followCtl = h.src, h.ctl
+	a.followRoot = uint32(hostPID) //nolint:gosec // a resolved host PID
+	if a.followCtl != nil {
+		r := a.followCtl.Report()
+		log.Printf("follow: bootstrap done (%d processes, %d passes)", r.FollowedTotal, r.BootstrapPasses)
+	}
+	return nil
+}
+
+// freezeFollow is the follow barrier at the start of Stop and of cleanup.
+// Tracker.Freeze silences callbacks before anything that can fail, so an
+// error here is diagnostic only: counted, logged, and shutdown continues.
+func (a *Agent) freezeFollow() {
+	if a.followCtl == nil {
+		return
+	}
+	if err := a.followCtl.Freeze(); err != nil {
+		a.followFreezeErrors++
+		log.Printf("follow: freeze: %v (callbacks are silenced; continuing)", err)
+	}
+}
+
+// stopGPU stops GPU ingestion, through the recorded hook when there is one.
+func (a *Agent) stopGPU() {
+	if a.gpuStop != nil {
+		a.gpuStop()
+		return
+	}
+	if a.gpuProfiler != nil {
+		a.gpuProfiler.Stop()
+	}
+}
+
+// logFollowReport prints the follow report, with the GPU's not-followed
+// count when GPU profiling ran.
+//
+// It runs after the profilers have closed, which joins their CFI and
+// interpreter workers, so failures those workers count late are in it.
+// gpuNotFollowed is read while the GPU maps are still open; profs are the
+// profilers as they were before cleanup cleared them.
+func (a *Agent) logFollowReport(gpuNotFollowed uint64, gpuWorkers []string, profs []any) {
+	if a.followCtl == nil {
+		return
+	}
+	r := a.followCtl.Report()
+	r.GPUNotFollowed = gpuNotFollowed
+	r.GPUWorkers = gpuWorkers
+	for _, p := range profs {
+		if u, ok := p.(unwindTableStatser); ok {
+			st := u.UnwindTableStats()
+			r.PoisonedCommits += st.PoisonedCommits
+			r.LeakedLeases += st.LeakedLeases
+		}
+	}
+	for _, line := range r.Lines() {
+		log.Printf("follow: %s", line)
+	}
+	if a.followFreezeErrors > 0 {
+		log.Printf("follow: freeze errors: %d", a.followFreezeErrors)
+	}
 }
 
 // New creates a new Agent with the given options.
@@ -123,6 +269,54 @@ func New(opts ...Option) (*Agent, error) {
 	a := &Agent{config: config}
 
 	return a, nil
+}
+
+// validateGPUMaxWorkers checks the --gpu-max-workers options.
+func (c *Config) validateGPUMaxWorkers() error {
+	if c.GPUMaxWorkers == nil {
+		if c.gpuMaxWorkersLedgerSet {
+			return errors.New("--gpu-max-workers-ledger needs --gpu-max-workers")
+		}
+		return nil
+	}
+	if !c.FollowChildren || !c.EnableGPU {
+		return errors.New("--gpu-max-workers needs --follow-children and --gpu")
+	}
+	l := *c.GPUMaxWorkers
+	if c.gpuMaxWorkersPercent {
+		switch {
+		case l.Percent < 1 || l.Percent > 100:
+			return errors.New("--gpu-max-workers percentage must be between 1 and 100")
+		case l.Min < 0 || l.Max < 0:
+			return errors.New("--gpu-max-workers-min and --gpu-max-workers-max must not be negative")
+		case l.Max > 0 && l.Min > l.Max:
+			return errors.New("--gpu-max-workers-min is greater than --gpu-max-workers-max")
+		}
+	} else {
+		switch {
+		case l.Count < 1:
+			return errors.New("--gpu-max-workers must be at least 1")
+		case l.Min != 0 || l.Max != 0:
+			return errors.New("--gpu-max-workers-min and --gpu-max-workers-max need a percentage")
+		}
+	}
+	if c.gpuMaxWorkersLedgerSet && (c.GPUMaxWorkersLedger < 1 || c.GPUMaxWorkersLedger > 65536) {
+		return errors.New("--gpu-max-workers-ledger must be between 1 and 65536")
+	}
+	return nil
+}
+
+// gpuQuota is the GPU consumer's quota configuration, nil without
+// --gpu-max-workers.
+func (c *Config) gpuQuota() *gpuprobe.QuotaConfig {
+	if c.GPUMaxWorkers == nil {
+		return nil
+	}
+	return &gpuprobe.QuotaConfig{
+		Limit:         *c.GPUMaxWorkers,
+		Ledger:        c.GPUMaxWorkersLedger,
+		HealthTimeout: c.GPUWorkerHealthTimeout,
+	}
 }
 
 // validate checks the configuration for errors.
@@ -199,6 +393,13 @@ func (c *Config) validate() error {
 
 	if c.PID != 0 && c.SystemWide {
 		return errors.New("PID and system-wide are mutually exclusive")
+	}
+
+	if c.FollowChildren && c.SystemWide {
+		return errors.New("--follow-children follows one process and its descendants; it cannot be combined with system-wide")
+	}
+	if err := c.validateGPUMaxWorkers(); err != nil {
+		return err
 	}
 
 	if c.PID == 0 && !c.SystemWide {
@@ -516,6 +717,19 @@ func (a *Agent) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if a.config.FollowChildren {
+		if err := a.startFollowing(hostPID); err != nil {
+			return err
+		}
+		// Some early returns below do not reach cleanup; none may leave
+		// the tracker open.
+		defer func() {
+			if !a.started && a.followCtl != nil {
+				_ = a.followCtl.Close()
+				a.followSrc, a.followCtl = nil, nil
+			}
+		}()
+	}
 	// hostPID replaces config.PID for downstream BPF setup;
 	// labels are passed to every profiler constructor.
 
@@ -573,7 +787,7 @@ func (a *Agent) Start(ctx context.Context) error {
 		// against on-disk binaries. Without these, every userspace
 		// frame in the resulting perf.data shows up as [unknown].
 		r := procmap.NewResolver()
-		if hostPID != 0 {
+		if hostPID != 0 && !a.config.FollowChildren {
 			emitCommForPID(a.perfDataWriter, hostPID)
 			emitUserspaceMmapsForPID(a.perfDataWriter, r, hostPID)
 		} else {
@@ -651,6 +865,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				return fmt.Errorf("create DWARF CPU profiler: %w", err)
@@ -676,6 +891,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				return fmt.Errorf("create DWARF CPU profiler: %w", err)
@@ -699,6 +915,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				return fmt.Errorf("create CPU profiler: %w", err)
@@ -716,15 +933,17 @@ func (a *Agent) Start(ctx context.Context) error {
 	if a.config.EnableOffCPUProfile {
 		switch a.config.Unwind {
 		case "dwarf", "auto":
-			p, err := dwarfagent.NewOffCPUProfiler(
+			p, err := dwarfagent.NewOffCPUProfilerWithHooks(
 				hostPID,
 				a.config.SystemWide,
 				cpus,
 				a.config.Tags,
+				nil, // hooks
 				labels,
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				a.cleanup()
@@ -745,6 +964,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				a.symbolizer,
 				a.kernelSymbolizer,
 				a.config.KernelStacks,
+				a.followSrc,
 			)
 			if err != nil {
 				a.cleanup()
@@ -779,12 +999,16 @@ func (a *Agent) Start(ctx context.Context) error {
 			ExecutionsPath:            a.config.GPUExecutionsPath,
 			CaptureID:                 a.capture.ID,
 			ProtectedPaths:            a.config.outputPaths(),
+			Follow:                    a.followSrc,
+			Quota:                     a.config.gpuQuota(),
 		})
 		if err != nil {
 			a.cleanup()
 			return fmt.Errorf("enable GPU profiling: %w", err)
 		}
 		a.gpuProfiler = p
+		a.gpuStop = p.Stop
+		a.gpuQuotaReport = p.FinalQuota
 		log.Printf("GPU profiler enabled (PID: %s, shim: %s)", a.pidLogStr(hostPID), a.config.GPUShimPath)
 	}
 
@@ -793,17 +1017,28 @@ func (a *Agent) Start(ctx context.Context) error {
 			hostPID,
 			a.config.SystemWide,
 			cpus,
+			a.followSrc,
 		)
 		if err != nil {
 			a.cleanup()
 			return fmt.Errorf("create PMU monitor: %w", err)
 		}
 		a.pmuMonitor = monitor
+		if a.followRoot != 0 {
+			monitor.SetFollowRoot(a.followRoot)
+		}
 		if a.config.SystemWide {
 			log.Println("PMU monitor enabled (system-wide)")
 		} else {
 			log.Printf("PMU monitor enabled (PID: %s)", a.pidLogStr(hostPID))
 		}
+	}
+
+	if a.followCtl != nil {
+		// Every profiler has loaded the followed map and subscribed: start
+		// delivering lifecycle events.
+		a.followCtl.Run()
+		log.Printf("follow: delivering process lifecycle events to the profilers")
 	}
 
 	a.started = true
@@ -819,12 +1054,14 @@ func (a *Agent) Stop(ctx context.Context) error {
 		return errors.New("agent not started")
 	}
 
+	// The follow barrier comes first: from here no lifecycle callback runs
+	// and nothing tears down per-process state until cleanup.
+	a.freezeFollow()
+
 	var lastErr error
 
 	// Stop GPU collection before slow CPU symbolization and artifact rendering.
-	if a.gpuProfiler != nil {
-		a.gpuProfiler.Stop()
-	}
+	a.stopGPU()
 	if a.config.GPUTelemetryReport != nil {
 		a.config.GPUTelemetryReport.Stop()
 	}
@@ -862,7 +1099,7 @@ func (a *Agent) Stop(ctx context.Context) error {
 			}
 		} else {
 			// Fall back to console output for backward compatibility
-			a.pmuMonitor.PrintMetrics(a.config.SystemWide, a.config.PerPID)
+			a.printPMU(a.pmuMonitor)
 		}
 	}
 
@@ -890,7 +1127,7 @@ func (a *Agent) Stop(ctx context.Context) error {
 		// Stop first: the final drain is what projects the last interval, so
 		// counting samples before it reported a capture shorter than one
 		// drain interval (2s) as "no GPU activity" and wrote nothing.
-		a.gpuProfiler.Stop()
+		a.stopGPU()
 		// A run that attached but saw no GPU work writes nothing and says
 		// so. That is not an error -- a CUDA process can legitimately be
 		// idle for the window -- but it must not look like a successful
@@ -1073,11 +1310,11 @@ func (a *Agent) logDebuginfodStats() {
 // Record loss, batch sequence gaps and missing CPU attribution have different
 // units and can describe the same failure. Never add them into one loss total.
 func (a *Agent) logGPUStats() {
+	// The final drain settles Dropped; cleanup can reach here without Stop.
+	a.stopGPU()
 	if a.gpuProfiler == nil {
 		return
 	}
-	// The final drain settles Dropped; cleanup can reach here without Stop.
-	a.gpuProfiler.Stop()
 	st := a.gpuProfiler.Stats()
 	logGPUIngestionStats(st)
 	// Lost after ingestion, so not in the transport counters: the timeline
@@ -1147,8 +1384,16 @@ func logGPUIngestionStats(st gpuprobe.Stats) {
 
 // cleanup releases profiler resources.
 func (a *Agent) cleanup() {
+	// Close can reach here without Stop: the same follow barrier, before
+	// any drain or profiler Close.
+	a.freezeFollow()
 	a.logDebuginfodStats()
 	a.logGPUStats()
+	var gpuNotFollowed uint64
+	if a.gpuProfiler != nil {
+		gpuNotFollowed = a.gpuProfiler.Stats().NotFollowed
+	}
+	reportProfs := []any{a.cpuProfiler, a.offcpuProfiler, a.gpuProfiler}
 	if a.cpuProfiler != nil {
 		a.cpuProfiler.Close()
 		a.cpuProfiler = nil
@@ -1172,6 +1417,25 @@ func (a *Agent) cleanup() {
 	if a.pmuMonitor != nil {
 		a.pmuMonitor.Close()
 		a.pmuMonitor = nil
+	}
+	// The profilers have joined their workers: the report is final.
+	// The quota report is read only now: the GPU profiler's Close stopped
+	// the grant and enroll endpoints and the death watcher, so it includes
+	// every decision and death up to the end.
+	var gpuWorkers []string
+	if a.gpuQuotaReport != nil {
+		if q := a.gpuQuotaReport(); q != nil {
+			gpuWorkers = q.Lines()
+		}
+	}
+	a.logFollowReport(gpuNotFollowed, gpuWorkers, reportProfs)
+	// The tracker last among the capture objects: every profiler above
+	// loaded its followed map.
+	if a.followCtl != nil {
+		if err := a.followCtl.Close(); err != nil {
+			log.Printf("follow: close: %v", err)
+		}
+		a.followSrc, a.followCtl = nil, nil
 	}
 	// Close the symbolizer last — profilers above may have been using it
 	// up until their own Close() calls completed.

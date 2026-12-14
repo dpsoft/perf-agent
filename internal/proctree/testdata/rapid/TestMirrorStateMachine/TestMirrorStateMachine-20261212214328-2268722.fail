@@ -1,0 +1,38 @@
+# 2026/12/12 21:43:28.251024 [TestMirrorStateMachine] [rapid] draw action: "fork"
+# 2026/12/12 21:43:28.251033 [TestMirrorStateMachine] [rapid] draw tgid: 3
+# 2026/12/12 21:43:28.251035 [TestMirrorStateMachine] [rapid] draw dt: 1
+# 2026/12/12 21:43:28.251036 [TestMirrorStateMachine] [rapid] draw deliver: true
+# 2026/12/12 21:43:28.251037 [TestMirrorStateMachine] [rapid] draw action: "exit"
+# 2026/12/12 21:43:28.251039 [TestMirrorStateMachine] [rapid] draw gen: proctree.Gen{TGID:0x3, StartNS:0x65}
+# 2026/12/12 21:43:28.251048 [TestMirrorStateMachine] [rapid] draw deliver: false
+# 2026/12/12 21:43:28.251049 [TestMirrorStateMachine] [rapid] draw action: "staleEntry"
+# 2026/12/12 21:43:28.251051 [TestMirrorStateMachine] [rapid] draw tgid: 3
+# 2026/12/12 21:43:28.251052 [TestMirrorStateMachine] [rapid] draw oldstart: 1
+# 2026/12/12 21:43:28.251054 [TestMirrorStateMachine] Added {3 1} after a newer generation (start 101)
+# 
+v0.4.8#11680507049800104508
+0x1084210842108
+0x38e38e38e38e4
+0x2
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0
+0x1
+0x1084210842108
+0x0
+0x1
+0x0
+0x0
+0x0
+0x1084210842108
+0x6b74f03291620
+0x6
+0x0
+0x38e38e38e38e4
+0x2
+0x0
+0x0
+0x0

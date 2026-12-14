@@ -90,6 +90,7 @@ perf-agent
 shim/perfagent-gpu-stub
 shim/perfagent-gpu-fpless
 shim/perfagent-gpu-dlopen-host
+shim/perfagent-gpu-grant-host
 # The frame-pointer-less producer the phase gate drives, same story
 shim/perfagent-gpu-fpless
 # The CUDA test workload the NVIDIA adapter is proven against: built by
@@ -134,3 +135,9 @@ go.work.sum
 
 # Local build artifacts (blazesym link dir, TLA+ jar and TLC state)
 /.build/
+
+# Local design specs and plans; public design detail goes to issues
+docs/superpowers/
+
+# Scratch directories internal/capture tests create beside the package.
+.verify-test-*

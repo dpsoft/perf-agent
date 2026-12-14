@@ -1,6 +1,9 @@
 package cpu
 
 import (
+	"io"
+	"os"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -325,4 +328,35 @@ func TestAnUnmeasuredSwitchAddsNoOnCPUSample(t *testing.T) {
 	assert.Equal(t, uint64(10), m.TotalCycles)
 	assert.Equal(t, uint64(1), m.PreemptedCount)
 	assert.Equal(t, uint64(1), m.VoluntaryCount)
+}
+
+// In follow mode a targeted capture holds the root and its descendants: the
+// root's block comes first, then the others in PID order.
+func TestTargetedPrintPutsRootFirst(t *testing.T) {
+	newM := func() *PidMetrics {
+		return &PidMetrics{
+			OnCPUHist:       hdrhistogram.New(0, 1000000000000000, 3),
+			RunqLatencyHist: hdrhistogram.New(0, 1000000000000, 3),
+		}
+	}
+	c := &CPUUsageCollector{metrics: map[uint32]*PidMetrics{40: newM(), 20: newM(), 30: newM()}}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	c.PrintMetricsRootFirst(30)
+	os.Stdout = stdout
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	var order []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if strings.HasPrefix(line, "=== PMU Metrics (PID: ") {
+			order = append(order, strings.TrimSuffix(strings.TrimPrefix(line, "=== PMU Metrics (PID: "), ") ==="))
+		}
+	}
+	if strings.Join(order, ",") != "30,20,40" {
+		t.Fatalf("PID order %v, want root 30 first, then 20, 40", order)
+	}
 }

@@ -10,6 +10,10 @@ type MetricsSnapshot struct {
 	Timestamp  time.Time
 	SystemWide bool
 	Processes  map[uint32]*ProcessMetrics
+
+	// Root, when set (follow mode), is the followed root: console output
+	// prints it first.
+	Root uint32
 }
 
 // ProcessMetrics holds all metrics for a single process.

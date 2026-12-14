@@ -38,6 +38,68 @@ capture enrols each Python process the first time it samples it, so that
 process's first samples are native-only and the rest carry Python frames.
 Processes that are never sampled are never stopped.
 
+## Following child processes
+
+`--follow-children` profiles `--pid` and every process descended from it,
+including those it starts during the capture. Use it for applications that
+run their work in worker processes:
+
+```bash
+# A gunicorn master and its workers, including workers it restarts
+./perf-agent --profile --offcpu --pid "$(pgrep -o gunicorn)" --follow-children --duration 60s
+
+# A torchrun launcher and the training processes it starts, CPU and GPU
+./perf-agent --profile --gpu --gpu-shim /path/to/libperfagent-gpu-nvidia.so \
+    --pid "$(pgrep -o torchrun)" --follow-children --duration 60s
+```
+
+It works with `--profile`, `--offcpu`, `--pmu` and `--gpu`, and produces the
+same single profile per kind as `--pid`, with samples from every followed
+process. It cannot be combined with `-a`. It needs Linux 6.2 or newer
+(validated on 6.6 and 7.3) and the host PID namespace: in Kubernetes the pod
+needs `hostPID: true`.
+
+**Which processes are followed.**
+
+- A process found when the capture starts is followed if its parent chain
+  reaches `--pid`.
+- A process created during the capture is followed if the process that
+  created it is followed. This is the creator, which differs from the parent
+  only for `CLONE_PARENT`.
+- Two consequences of that mix: a `CLONE_PARENT` child that already existed
+  is missed, and so is a child whose parent exited, and was reparented, before
+  the start-up scan reached it.
+- Processes that are not descendants are not followed: siblings, and daemons
+  started by systemd or the kubelet.
+- Up to 1024 processes are followed at a time. Processes past that are not
+  profiled and are named in the report as overflow.
+
+**The report.** At the end of the run perf-agent logs `follow:` lines. They
+give the processes followed (in total and at peak), overflow, the start-up
+scan, events lost and repaired, failures per kind (unwind tables, interpreter
+frames, GPU registration, labels) and GPU processes seen but not followed.
+
+**Limits.**
+
+- A PID reused by an unrelated process during the capture is told apart by
+  its start time, so the new process is not profiled as if it were followed.
+  Samples are still keyed by the numeric PID, so two followed lifetimes of one
+  PID merge in the profile. `pid_reused` counts the reuse seen, as a lower
+  bound.
+- A process that exits during the capture keeps its address-space mappings
+  until the profiles are written, so the native frames it recorded resolve.
+  Its unwind tables are released 5 s after the exit (sooner when more than
+  4096 exited processes are waiting, counted as `evicted early`); samples it
+  took before then are already unwound.
+- Python function names are read from the live process. In CPU profiles they
+  are read when the profile is written, so the Python frames of a process
+  that exited before the end of the capture show as `python:0x...` addresses,
+  as they do for an exited `--pid` target today.
+- With the DWARF unwinder (the default), `--profile` and `--offcpu` each build
+  their own unwind tables and watch mappings for every followed process, so
+  together they pay that cost twice.
+- Debuginfo prefetch covers the `--pid` process only.
+
 ## GPU
 
 CUDA kernels land under the code that queued them, joined on CUPTI's
@@ -305,6 +367,61 @@ to OTLP, and the internal `/metrics` endpoint is unchanged.
 
 ---
 
+## Inspecting and comparing profiles
+
+`cmd/flamegraph` can also answer questions about one profile or compare two,
+over the same profile model, without drawing the full graph. These flags read
+leaf-first pprof only, never find an executions sidecar on their own, and exit
+2 when combined with `-folded`, `-fuse`, `-stack-order root-first`,
+`-gpu-telemetry` or `-raw-vendor-frames`. `-sample-index` applies to all of
+them; any negative value chooses automatically, as for `-folded`. The executions sidecar is the file perf-agent writes with
+`--gpu-executions-output`.
+
+```bash
+# The 20 widest nodes, as JSON lines {"id","path","cum"}; -list-nodes 0 prints none
+go run ./cmd/flamegraph -list-nodes 20 profile.pb.gz
+
+# Facts for one node: its ID, or a root-first name path
+go run ./cmd/flamegraph -facts 'main;work;inner' -execlog profile.executions profile.pb.gz
+
+# Diff against a base profile: writes profile.pb.gz.diff.html and .diff.json
+go run ./cmd/flamegraph -diff base.pb.gz -execlog-base base.executions \
+    -execlog profile.executions profile.pb.gz
+```
+
+A sidecar named by `-execlog` or `-execlog-base` that is a missing file, a
+directory, or a regular file that cannot be opened exits 1 before anything
+is loaded. One that is read
+but does not match its profile (another capture, a truncated file) is not an
+error: the executions facts say why they are unavailable.
+
+A name path that matches several nodes (the same name in different modules)
+exits 1 and lists the candidate IDs on stderr; pass one of them instead.
+`-diff` writes the page to `-o` (default `<profile>.diff.html`) and the diff
+JSON next to it with `.json` replacing `.html`; it refuses an `-o` that
+names an input profile or sidecar, or a link to one. Each output file is
+written atomically (the JSON first, then the page); the pair is not, so a
+failure between the two can leave a new JSON beside an old page. The page
+names each side by its file name (hover for the profile's handle), shows
+readable durations and sizes beside the exact values, and its tooltips
+carry each node's base and new IDs for `-facts`.
+
+The diff JSON is compact and its format is unstable. The union is a flat
+`nodes` list in pre-order, so a node follows its parent and the JSON is no
+deeper for a deep stack. Each node has an `id` (`<base node id>/<new node id>`,
+`-` for a side the node is absent from), a `parent` (the parent's `id`,
+absent on the root) and a `depth`. `per_unit` states once whether
+per-unit-of-work deltas are available, and why not; nodes carry
+`delta_per_unit` only when they are.
+
+A node's `why` measures shares strictly below the nearest matched node at or
+above it, because that node's own frame is the same on both sides. On a
+matched node whose own frame is unresolved, the share in its `why` can
+therefore differ from that node's quality in the profile model (its
+`NodeQuality`), which counts the node's own frame; `-facts` prints neither.
+A one-sided node whose own frame is unresolved is `own frame unresolved`,
+and everything below it `ancestor frame unresolved`.
+
 ## Continuous GPU telemetry and OTLP
 
 Run telemetry until SIGINT/SIGTERM, with optional OTLP/HTTP protobuf delivery:
@@ -417,6 +534,11 @@ for concurrent writers with separate lock directories.
 | `--pmu` | Enable PMU hardware counters | `false` |
 | `--pid <PID>` | Target process ID | - |
 | `-a, --all` | System-wide (all processes) | `false` |
+| `--follow-children` | Also profile every descendant of `--pid`, including processes it starts during the capture; see [Following child processes](#following-child-processes) | `false` |
+| `--gpu-max-workers` | With `--follow-children --gpu`: let at most N, or P%, of the followed workers activate GPU profiling; workers must run with `PERFAGENT_GPU_ACTIVATION=grant`. See [GPU injection](gpu-injection.md#activating-gpu-profiling-in-only-some-workers) | - |
+| `--gpu-max-workers-min` | With a percentage: never allow fewer workers than this | `0` |
+| `--gpu-max-workers-max` | With a percentage: never allow more workers than this (`0`: no bound) | `0` |
+| `--gpu-max-workers-ledger` | Worker records the quota keeps, 1–65536 | `4096` |
 | `--per-pid` | Per-PID breakdown (only with `-a --pmu`) | `false` |
 | `--duration` | Collection duration | `10s` |
 | `--gpu-stack-memo` | Symbolized GPU launch stacks to remember for 2 s; `-1` disables | `4096` |

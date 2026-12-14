@@ -15,6 +15,7 @@ import (
 	"github.com/cilium/ebpf"
 
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
+	"github.com/dpsoft/perf-agent/unwind/interp"
 	"github.com/dpsoft/perf-agent/unwind/procmap"
 )
 
@@ -302,7 +303,7 @@ func FindInterpreter(pid uint32) (path string, v Version, err error) {
 // loop tries threads until one has a state; only refusals that are the same
 // for every thread (wrong version, free-threaded build, unsupported
 // architecture) stop it early.
-func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps) (Result, error) {
+func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps, fence interp.Fence) (Result, error) {
 	if err := RequireGlibc(pid); err != nil {
 		v, _ := DetectFromSoname(libPath)
 		return refuseWith(v, err), nil
@@ -348,7 +349,7 @@ func AttachProcess(pid uint32, libPath string, tableID uint64, m *BPFMaps) (Resu
 			break
 		}
 		tried++
-		res, err := Attach(pid, libPath, code, m, NewProcReader(int(pid), tid))
+		res, err := Attach(pid, libPath, code, m, NewProcReader(int(pid), tid), fence)
 		if err != nil {
 			return res, err
 		}
@@ -438,8 +439,15 @@ const (
 // Returns found == false, with no error, for a process that maps no CPython
 // image at all -- which is nearly every process on a machine, and is not
 // worth an error value.
-func EnrollTarget(pid uint32, m *BPFMaps) (libPath string, found bool, res Result, err error) {
-	interps, ferr := FindInterpreters(pid)
+// Test seams for EnrollTarget's candidate loop.
+var (
+	findInterpreters  = FindInterpreters
+	tableIDForMapping = TableIDForMapping
+	attachProcess     = AttachProcess
+)
+
+func EnrollTarget(pid uint32, m *BPFMaps, fence interp.Fence) (libPath string, found bool, res Result, err error) {
+	interps, ferr := findInterpreters(pid)
 	if ferr != nil {
 		if errors.Is(ferr, ErrNoInterpreterMapped) {
 			return "", false, Result{}, nil
@@ -450,7 +458,7 @@ func EnrollTarget(pid uint32, m *BPFMaps) (libPath string, found bool, res Resul
 	var lastRes Result
 	var lastPath string
 	for _, in := range interps {
-		tableID, terr := TableIDForMapping(pid, in.Path)
+		tableID, terr := tableIDForMapping(pid, in.Path)
 		if terr != nil {
 			// This image cannot be keyed the way the CFI tables key it, so a
 			// range installed for it would sit under a table_id no PC
@@ -458,7 +466,12 @@ func EnrollTarget(pid uint32, m *BPFMaps) (libPath string, found bool, res Resul
 			lastPath, lastRes = in.Path, refuseWith(in.Version, terr)
 			continue
 		}
-		r, aerr := AttachProcess(pid, in.Path, tableID, m)
+		r, aerr := attachProcess(pid, in.Path, tableID, m, fence)
+		if errors.Is(r.Reason, interp.ErrStale) || errors.Is(aerr, interp.ErrStale) {
+			// The process changed owner: no later image is tried, and
+			// nothing may overwrite this result.
+			return in.Path, true, r, aerr
+		}
 		if aerr != nil {
 			lastPath, lastRes = in.Path, r
 			continue

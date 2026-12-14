@@ -2,6 +2,7 @@ package ehmaps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -29,12 +30,30 @@ type PIDTracker struct {
 
 	mu        sync.Mutex
 	perPID    map[uint32]*pidState
-	onNewExec func(pid uint32) // nil → no hook; producer skips dispatch entirely
+	seen      map[uint32]map[string]struct{} // pid → binaries already attached; guarded by mu
+	rev       map[uint32]uint64              // pid → mapping revision, bumped by every commit and detach; guarded by mu
+	onNewExec func(pid uint32)               // nil → no hook; producer skips dispatch entirely
+
+	fence           OwnerFence // non-nil: follow mode owns PID lifecycles
+	poisonedCommits uint64
+	leakedLeases    uint64
+	leaked          []leakedState // kept by a Detach whose deletes failed; released by Close
 }
 
 type pidState struct {
 	mappings []PIDMapping
-	tableIDs map[uint64]struct{}
+	tableIDs map[uint64]struct{}            // legacy references, held through the PID's holder
+	leases   map[Holder]map[uint64]struct{} // lease → tables, from installed preparations
+	poisoned bool                           // a commit's rollback failed; the entries were deleted
+}
+
+func newPIDState() *pidState {
+	return &pidState{tableIDs: map[uint64]struct{}{}, leases: map[Holder]map[uint64]struct{}{}}
+}
+
+type leakedState struct {
+	pid uint32
+	st  *pidState
 }
 
 // NewPIDTracker wires a tracker around an already-loaded set of BPF maps.
@@ -45,6 +64,8 @@ func NewPIDTracker(store *TableStore, pidMappings, pidMapLengths *ebpf.Map) *PID
 		pidMappings: pidMappings,
 		pidMapLens:  pidMapLengths,
 		perPID:      map[uint32]*pidState{},
+		seen:        map[uint32]map[string]struct{}{},
+		rev:         map[uint32]uint64{},
 	}
 }
 
@@ -103,7 +124,7 @@ func (t *PIDTracker) Attach(pid uint32, binPath, openPath string) error {
 	defer t.mu.Unlock()
 	st, ok := t.perPID[pid]
 	if !ok {
-		st = &pidState{tableIDs: map[uint64]struct{}{}}
+		st = newPIDState()
 		t.perPID[pid] = st
 	}
 	st.mappings = append(st.mappings, newMappings...)
@@ -154,7 +175,7 @@ func (t *PIDTracker) EnrollWithoutCompile(pid uint32, binPath, openPath string, 
 	defer t.mu.Unlock()
 	st, exists := t.perPID[pid]
 	if !exists {
-		st = &pidState{tableIDs: map[uint64]struct{}{}}
+		st = newPIDState()
 		t.perPID[pid] = st
 	}
 	st.mappings = append(st.mappings, newMappings...)
@@ -191,17 +212,23 @@ func (t *PIDTracker) AttachCompileOnly(pid uint32, binPath, openPath string) err
 	defer t.mu.Unlock()
 	st, ok := t.perPID[pid]
 	if !ok {
-		st = &pidState{tableIDs: map[uint64]struct{}{}}
+		st = newPIDState()
 		t.perPID[pid] = st
 	}
 	st.tableIDs[tableID] = struct{}{}
 	return nil
 }
 
-// Detach removes the PID from the pid_mappings map and releases all
-// binaries it held. Safe to call for an unknown PID (no-op).
+// Detach removes the PID from the pid_mappings map and releases every
+// reference it held: legacy PID references and leases, poisoned ones
+// included. The references are released only after both deletes succeed;
+// if a delete fails, rows referencing them may still be visible, so they are
+// kept, counted as leaked, and released by Close. Safe to call for an
+// unknown PID (no-op).
 func (t *PIDTracker) Detach(pid uint32) error {
 	t.mu.Lock()
+	delete(t.seen, pid) // even with no state: a failed attach still marked its binary seen
+	t.rev[pid]++        // a snapshot taken before this detach is stale
 	st, ok := t.perPID[pid]
 	if !ok {
 		t.mu.Unlock()
@@ -210,25 +237,25 @@ func (t *PIDTracker) Detach(pid uint32) error {
 	delete(t.perPID, pid)
 	t.mu.Unlock()
 
-	var firstErr error
+	var delErr error
 	if t.pidMappings != nil {
-		if err := t.pidMappings.Delete(pid); err != nil {
-			firstErr = fmt.Errorf("delete pid_mappings[%d]: %w", pid, err)
+		if err := t.pidMappings.Delete(pid); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			delErr = fmt.Errorf("delete pid_mappings[%d]: %w", pid, err)
 		}
 	}
 	if t.pidMapLens != nil {
-		if err := t.pidMapLens.Delete(pid); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("delete pid_mapping_lengths[%d]: %w", pid, err)
+		if err := t.pidMapLens.Delete(pid); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			delErr = errors.Join(delErr, fmt.Errorf("delete pid_mapping_lengths[%d]: %w", pid, err))
 		}
 	}
-	if t.store != nil {
-		for tid := range st.tableIDs {
-			if err := t.store.ReleaseBinary(tid, pid); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
+	if delErr != nil {
+		t.mu.Lock()
+		t.leaked = append(t.leaked, leakedState{pid: pid, st: st})
+		t.leakedLeases += uint64(len(st.leases) + len(st.tableIDs))
+		t.mu.Unlock()
+		return delErr
 	}
-	return firstErr
+	return t.releaseState(pid, st)
 }
 
 // mmapEventSource is the shape both *MmapWatcher and
@@ -248,7 +275,6 @@ type mmapEventSource interface {
 // would filter out. Used by dwarfagent.session to keep a procmap
 // Resolver's cache in sync with MMAP2/EXIT events.
 func (t *PIDTracker) Run(ctx context.Context, w mmapEventSource, observers ...func(MmapEventRecord)) {
-	seen := map[uint32]map[string]struct{}{} // pid → set of paths already attached
 	for {
 		select {
 		case <-ctx.Done():
@@ -257,23 +283,34 @@ func (t *PIDTracker) Run(ctx context.Context, w mmapEventSource, observers ...fu
 			if !ok {
 				return
 			}
+			if t.fence != nil && !t.fence.Admit(ev.PID) {
+				continue // not followed: no observer, no side work
+			}
 			for _, obs := range observers {
 				obs(ev)
+			}
+			if t.fence != nil {
+				// Follow mode: proctree owns fork and exit; an executable
+				// mapping is built under the current owner's epoch.
+				if ev.Kind == MmapEvent && looksExecutable(ev) {
+					t.handleFencedMmap(ev)
+				}
+				continue
 			}
 			switch ev.Kind {
 			case MmapEvent:
 				if !looksExecutable(ev) {
 					continue
 				}
-				bucket, present := seen[ev.PID]
-				if !present {
-					bucket = map[string]struct{}{}
-					seen[ev.PID] = bucket
+				t.mu.Lock()
+				_, already := t.seen[ev.PID][ev.Filename]
+				if !already {
+					t.markSeen(ev.PID, []string{ev.Filename})
 				}
-				if _, already := bucket[ev.Filename]; already {
+				t.mu.Unlock()
+				if already {
 					continue
 				}
-				bucket[ev.Filename] = struct{}{}
 				// Resolve an openable path: prefer /proc/<pid>/map_files/<va>-<va>
 				// (works for deleted-but-mapped binaries) then the symbolic
 				// filename. Cache key stays the symbolic Filename.
@@ -310,7 +347,6 @@ func (t *PIDTracker) Run(ctx context.Context, w mmapEventSource, observers ...fu
 				if ev.TID != ev.PID {
 					continue
 				}
-				delete(seen, ev.PID)
 				if err := t.Detach(ev.PID); err != nil {
 					slog.Debug("ehmaps: Detach failed", "pid", ev.PID, "err", err)
 				}

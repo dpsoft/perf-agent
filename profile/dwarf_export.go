@@ -35,7 +35,10 @@ const PerfDwarfSampleRecordSize = unsafe.Sizeof(perf_dwarfSampleRecord{})
 // cfg.KernelStacks). When false, kernel-stack capture is fully bypassed
 // at sample time; the CollectKernel bit on each pid_config entry is a
 // no-op. When true, kernel stacks are captured for matched samples.
-func LoadPerfDwarf(systemWide, kernelStacks bool) (*PerfDwarf, error) {
+// followed, when non-nil, is follow mode: follow_mode is set and the
+// program admits the tracker's followed set through this map, which
+// replaces the object's own.
+func LoadPerfDwarf(systemWide, kernelStacks bool, followed *ebpf.Map) (*PerfDwarf, error) {
 	// Match perfagent/agent.go's Start() ordering: promote caps to the
 	// effective set, then raise RLIMIT_MEMLOCK via CAP_SYS_ADMIN, then
 	// load the BPF program. Without RemoveMemlock the BPF_MAP_CREATE
@@ -63,11 +66,20 @@ func LoadPerfDwarf(systemWide, kernelStacks bool) (*PerfDwarf, error) {
 		if err := spec.Variables["kernel_stacks_enabled"].Set(kernelStacks); err != nil {
 			return nil, fmt.Errorf("set kernel_stacks_enabled: %w", err)
 		}
+		if followed != nil {
+			if err := spec.Variables["follow_mode"].Set(true); err != nil {
+				return nil, fmt.Errorf("set follow_mode: %w", err)
+			}
+		}
 		return spec, nil
 	}
 	p := &PerfDwarf{}
 	if err := loadWithInterpGate("perf_dwarf", newSpec, func(spec *ebpf.CollectionSpec) error {
-		return spec.LoadAndAssign(&p.objs, nil)
+		var opts *ebpf.CollectionOptions
+		if followed != nil {
+			opts = &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"followed": followed}}
+		}
+		return spec.LoadAndAssign(&p.objs, opts)
 	}); err != nil {
 		return nil, fmt.Errorf("load and assign: %w", err)
 	}

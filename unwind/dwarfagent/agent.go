@@ -5,8 +5,11 @@ import (
 	"io"
 	"os"
 
+	"github.com/cilium/ebpf"
+
 	"github.com/dpsoft/perf-agent/internal/perfdata"
 	"github.com/dpsoft/perf-agent/internal/perfevent"
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/pprof"
 	"github.com/dpsoft/perf-agent/profile"
 	"github.com/dpsoft/perf-agent/symbolize"
@@ -63,26 +66,32 @@ type Profiler struct {
 // symbolizes the per-sample kernel IPs; pass symbolize.NoopKernelSymbolizer{}
 // when kernelStacks is false (or callers don't have a kernel symbolizer
 // yet — Task 6 wires the real one through the Agent).
-func NewProfilerWithMode(pid int, systemWide bool, cpus []uint, tags []string, sampleRate int, hooks *Hooks, mode Mode, labels map[string]string, perfData *perfdata.Writer, eventSpec *perfevent.EventSpec, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*Profiler, error) {
+//
+// follow, when non-nil, is follow mode (see newSession); the mode is eager.
+func NewProfilerWithMode(pid int, systemWide bool, cpus []uint, tags []string, sampleRate int, hooks *Hooks, mode Mode, labels map[string]string, perfData *perfdata.Writer, eventSpec *perfevent.EventSpec, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool, follow *proctree.Tracker) (*Profiler, error) {
 	if !systemWide && pid <= 0 {
 		return nil, fmt.Errorf("dwarfagent: pid must be > 0 when systemWide=false")
 	}
 	// Per-PID always eager regardless of caller-passed mode (per spec).
-	if !systemWide {
+	if !systemWide || follow != nil {
 		mode = ModeEager
 	}
-	objs, err := profile.LoadPerfDwarf(systemWide, kernelStacks)
+	var followed *ebpf.Map
+	if follow != nil {
+		followed = follow.Map()
+	}
+	objs, err := profile.LoadPerfDwarf(systemWide, kernelStacks, followed)
 	if err != nil {
 		return nil, fmt.Errorf("load perf_dwarf: %w", err)
 	}
-	if !systemWide {
+	if !systemWide && follow == nil {
 		if err := objs.AddPID(uint32(pid)); err != nil {
 			_ = objs.Close()
 			return nil, fmt.Errorf("add pid to filter: %w", err)
 		}
 	}
 
-	sess, err := newSession(objs, pid, systemWide, cpus, tags, "dwarfagent", hooks, mode, labels, perfData, sym, kernelSym)
+	sess, err := newSession(objs, pid, systemWide, cpus, tags, "dwarfagent", hooks, mode, labels, perfData, sym, kernelSym, follow)
 	if err != nil {
 		_ = objs.Close()
 		return nil, err
@@ -118,7 +127,7 @@ func NewProfilerWithMode(pid int, systemWide bool, cpus []uint, tags []string, s
 // NewProfilerWithHooks is the ModeEager variant of NewProfilerWithMode.
 // Pass nil for labels when no per-sample static labels are needed.
 func NewProfilerWithHooks(pid int, systemWide bool, cpus []uint, tags []string, sampleRate int, hooks *Hooks, labels map[string]string, perfData *perfdata.Writer, eventSpec *perfevent.EventSpec, sym symbolize.Symbolizer, kernelSym symbolize.KernelSymbolizer, kernelStacks bool) (*Profiler, error) {
-	return NewProfilerWithMode(pid, systemWide, cpus, tags, sampleRate, hooks, ModeEager, labels, perfData, eventSpec, sym, kernelSym, kernelStacks)
+	return NewProfilerWithMode(pid, systemWide, cpus, tags, sampleRate, hooks, ModeEager, labels, perfData, eventSpec, sym, kernelSym, kernelStacks, nil)
 }
 
 // NewProfiler loads the perf_dwarf BPF program, wires ehmaps via

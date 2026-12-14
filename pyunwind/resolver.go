@@ -2,7 +2,9 @@ package pyunwind
 
 import (
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 // Resolver turns code-object addresses into names for one process, and
@@ -126,40 +128,78 @@ func baseName(p string) string {
 	return p
 }
 
-// resolvers holds one Resolver per attached process.
+// resolverOwner identifies one module instance in the resolver registry.
+// Owner 0 is the exported InstallResolver/RemoveResolver shim.
+type resolverOwner uint64
+
+var nextResolverOwner atomic.Uint64
+
+type ownedResolver struct {
+	owner resolverOwner
+	r     *Resolver
+}
+
+// resolvers holds, per process, one Resolver per module instance that
+// attached it, most recent last.
 //
 // Package-level because the namer registered with unwind/interp is
 // package-level: the interp registry is keyed by unwinder id, not by module
-// instance, and a process is attached by whichever module instance happens to
-// own that pid.
+// instance. CPU, off-CPU and GPU module instances can be alive at once and
+// attach the same process, so every entry carries its owner: one instance's
+// Detach or Close removes only its own entries, never another's.
 var (
 	resolversMu sync.RWMutex
-	resolvers   = map[uint32]*Resolver{}
+	resolvers   = map[uint32][]ownedResolver{}
 )
 
-// InstallResolver records the resolver to use for pid. Called at attach, where
-// the interpreter's version -- and therefore whether its code offsets are
-// measured at all -- has just been established.
-func InstallResolver(pid uint32, r *Resolver) {
+// installResolverFor records o's resolver for pid, replacing o's previous
+// entry and making it the most recent.
+func installResolverFor(o resolverOwner, pid uint32, r *Resolver) {
 	resolversMu.Lock()
 	defer resolversMu.Unlock()
-	if r == nil {
+	entries := slices.DeleteFunc(resolvers[pid], func(e ownedResolver) bool { return e.owner == o })
+	if r != nil {
+		entries = append(entries, ownedResolver{owner: o, r: r})
+	}
+	if len(entries) == 0 {
 		delete(resolvers, pid)
 		return
 	}
-	resolvers[pid] = r
+	resolvers[pid] = entries
 }
 
-// RemoveResolver forgets pid. The cached names go with it, which is correct:
-// they described that process, and a pid is reused.
-func RemoveResolver(pid uint32) {
+// removeResolverFor forgets o's resolver for pid. The cached names go with
+// it, which is correct: they described that process, and a pid is reused.
+func removeResolverFor(o resolverOwner, pid uint32) { installResolverFor(o, pid, nil) }
+
+// removeAllResolversOf forgets every resolver o installed.
+func removeAllResolversOf(o resolverOwner) {
 	resolversMu.Lock()
 	defer resolversMu.Unlock()
-	delete(resolvers, pid)
+	for pid, entries := range resolvers {
+		entries = slices.DeleteFunc(entries, func(e ownedResolver) bool { return e.owner == o })
+		if len(entries) == 0 {
+			delete(resolvers, pid)
+		} else {
+			resolvers[pid] = entries
+		}
+	}
 }
 
+// InstallResolver records r for pid under owner 0, for callers outside a
+// module instance.
+func InstallResolver(pid uint32, r *Resolver) { installResolverFor(0, pid, r) }
+
+// RemoveResolver forgets owner 0's resolver for pid.
+func RemoveResolver(pid uint32) { removeResolverFor(0, pid) }
+
+// resolverFor returns the most recently installed resolver for pid.
 func resolverFor(pid uint32) *Resolver {
 	resolversMu.RLock()
 	defer resolversMu.RUnlock()
-	return resolvers[pid]
+	entries := resolvers[pid]
+	if len(entries) == 0 {
+		return nil
+	}
+	return entries[len(entries)-1].r
 }

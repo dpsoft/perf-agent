@@ -184,10 +184,11 @@ jobs:
           sudo env PATH="$PATH" LD_LIBRARY_PATH="/usr/local/lib:$LD_LIBRARY_PATH" \
             "$(which go)" test -v -timeout 15m \
             ./cpu/... ./profile/... ./offcpu/... ./pyunwind/... ./unwind/dwarfagent/... \
+            ./internal/proctree/... ./internal/pidfd/... ./internal/gpuquota/... \
             2>&1 | tee /tmp/privileged-unit.log
           test "${PIPESTATUS[0]}" -eq 0 || exit 1
           # A pass that skipped the very tests it exists to run is not a pass.
-          for t in TestPerfDwarfLoads TestProfilerEndToEnd TestOffCPUProfilerEndToEnd; do
+          for t in TestPerfDwarfLoads TestProfilerEndToEnd TestOffCPUProfilerEndToEnd TestTrackerLoads; do
             if grep -q "^--- SKIP: $t" /tmp/privileged-unit.log; then
               echo "::error::$t SKIPPED in the privileged pass; it is covering nothing"
               exit 1
@@ -373,6 +374,11 @@ jobs:
       # The first CI run of this branch went green with that gate skipped,
       # because an interpreter prologue we could not parse was classified
       # as an environment limitation. This is what stops that recurring.
+      # The --gpu-max-workers end-to-end tests drive GPU-free stub workers;
+      # without the stub they skip and cover nothing.
+      - name: Build the GPU-free stub worker
+        run: make -C shim perfagent-gpu-stub
+
       - name: Run integration tests
         run: |
           cd test

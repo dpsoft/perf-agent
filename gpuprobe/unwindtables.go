@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/unwind/ehmaps"
 	"github.com/dpsoft/perf-agent/unwind/interp"
 )
@@ -58,7 +59,16 @@ type pidRegistrar interface {
 	// Unregister removes pid's mappings and drops its references to the
 	// shared CFI tables, evicting any table no other PID still holds.
 	Unregister(pid uint32) error
+	// RegisterFenced is Register for follow mode: it builds pid's tables
+	// off-lock and installs them, and enrols interpreters, only while epoch
+	// e still owns pid. A refused fence installs nothing and returns
+	// errStaleOwner.
+	RegisterFenced(pid uint32, e proctree.Epoch, owners *proctree.Owners) (int, error)
 }
+
+// errStaleOwner reports a registration whose PID changed owner while it ran.
+// It is not a failure: the new owner registers on its own.
+var errStaleOwner = errors.New("gpuprobe: pid changed owner during registration")
 
 // ehmapsRegistrar is the real registrar: unwind/ehmaps, driving
 // unwind/ehcompile, over this program's own copies of the walker's maps.
@@ -73,7 +83,10 @@ type ehmapsRegistrar struct {
 	// Nil is usable: every method on a nil *interp.Set is a no-op, so a build
 	// with no modules registered, or a kernel that refused the handoff, needs
 	// no branch here.
-	interp *interp.Set
+	interp gpuInterp
+	// interpFail, in follow mode, counts a real interpreter failure of a
+	// first attempt; the Set's retry hook counts a later one.
+	interpFail func()
 	// interpEnrolled records whether any module ever recognised a producer, so
 	// Close can tell "this workload had no interpreter in it" from "it had one
 	// and the walk found nothing" -- which are the same row of zeroes
@@ -86,6 +99,41 @@ type ehmapsRegistrar struct {
 // offcpu_dwarf use, and the store/tracker pair is constructed exactly as
 // dwarfagent.newSession constructs it. The caller owns the maps; neither the
 // store nor the tracker closes them.
+// gpuInterp is the part of *interp.Set the registrar drives. Every method on
+// a nil *interp.Set is a no-op, so a Set that failed to attach still fits.
+type gpuInterp interface {
+	Enroll(pid uint32, logf func(string, ...any)) bool
+	EnrollFenced(pid uint32, fence interp.Fence, logf func(string, ...any)) interp.EnrollResult
+	Detach(pid uint32, logf func(string, ...any))
+	LogCounters(enrolled bool, logf func(string, ...any))
+	Close() error
+	SetRetryFailureHook(fn func(pid uint32, err error))
+}
+
+// setInterpFailure routes interpreter failures to fail, once per failure:
+// a first attempt's error from enrolInterp, and a retry's from the Set's
+// hook. Stale results are filtered before either.
+func (r *ehmapsRegistrar) setInterpFailure(fail func()) {
+	r.interpFail = fail
+	r.interp.SetRetryFailureHook(func(uint32, error) { fail() })
+}
+
+// enrolInterp offers pid to the interpreter modules behind fence. A real
+// first-attempt error is counted as an interpreter failure; it never fails
+// the native CFI registration.
+func (r *ehmapsRegistrar) enrolInterp(pid uint32, fence interp.Fence) interp.EnrollResult {
+	res := r.interp.EnrollFenced(pid, fence, func(format string, args ...any) {
+		log.Printf("gpuprobe: "+format, args...)
+	})
+	if res.Recognised {
+		r.interpEnrolled.Store(true)
+	}
+	if res.Err != nil && r.interpFail != nil {
+		r.interpFail()
+	}
+	return res
+}
+
 func newEhmapsRegistrar(objs *gpuusdtObjects) *ehmapsRegistrar {
 	store := ehmaps.NewTableStore(
 		objs.CfiRules, objs.CfiLengths,
@@ -160,6 +208,39 @@ func (r *ehmapsRegistrar) Register(pid uint32) (int, error) {
 	return n, nil
 }
 
+// RegisterFenced builds pid's tables off-lock, installs them only while epoch
+// e owns pid, then offers the process to the interpreter modules behind the
+// same fence. A refusal at either step publishes nothing more and reports
+// errStaleOwner; what was built is released.
+func (r *ehmapsRegistrar) RegisterFenced(pid uint32, e proctree.Epoch, owners *proctree.Owners) (int, error) {
+	p, err := r.tracker.PrepareAll(pid)
+	if err != nil {
+		return 0, err
+	}
+	installed, err := owners.Fenced(pid, e, func() error { return r.tracker.Install(p) })
+	if !installed || err != nil {
+		_ = p.Release() // a no-op if a poisoned install kept it
+		if err != nil {
+			return 0, err
+		}
+		return 0, errStaleOwner
+	}
+	fence := func(publish func() error) (bool, error) { return owners.Fenced(pid, e, publish) }
+	res := r.enrolInterp(pid, fence)
+	owned, _ := owners.Fenced(pid, e, func() error { return nil })
+	return fencedOutcome(p.Binaries(), res, owned)
+}
+
+// fencedOutcome is RegisterFenced's last word: an interpreter enrolment
+// refused as stale, or an owner gone by the end, makes the whole
+// registration stale; the transition's detach released what it installed.
+func fencedOutcome(n int, res interp.EnrollResult, owned bool) (int, error) {
+	if res.Stale || !owned {
+		return 0, errStaleOwner
+	}
+	return n, nil
+}
+
 // Close reports the handoff counters and then releases the interpreter
 // modules.
 //
@@ -221,6 +302,7 @@ const (
 
 type pidRegEntry struct {
 	pid   uint32
+	epoch proctree.Epoch // the owner epoch this entry was created under (follow mode)
 	state pidRegState
 	elem  *list.Element
 	// enrolled records that this PID came through the startup rendezvous
@@ -234,7 +316,8 @@ type pidRegEntry struct {
 
 // pidWork is one unit of registrar I/O, handed to the worker goroutine.
 type pidWork struct {
-	pid uint32
+	pid   uint32
+	epoch proctree.Epoch
 	// release inverts the request: tear this PID's tables down instead of
 	// installing them.
 	release bool
@@ -251,7 +334,10 @@ type unwindStats struct {
 	requestsDropped      uint64
 	releaseFailed        uint64
 	binariesAttached     uint64
-	lastErr              string
+	// genMismatch counts quota-mode registrations refused because the owner
+	// captured was not the generation that was authorized.
+	genMismatch uint64
+	lastErr     string
 }
 
 // enrollOutcome is what the rendezvous decided for one connecting producer.
@@ -355,6 +441,124 @@ type pidRegistry struct {
 	wasEnrolledCap int
 	stats          unwindStats
 	closed         bool
+
+	// Follow mode. owners fences every publication and release by epoch;
+	// detach is what a transition runs, synchronously under the owner lock
+	// (the consumer's detachGPU); fail counts a real registration failure.
+	owners *proctree.Owners
+	detach func(pid uint32)
+	fail   func()
+
+	// Test seams: after a request took its owner, and after a registration
+	// returned but before its completion is recorded.
+	afterOwnerFor  func(pid uint32)
+	beforeComplete func(pid uint32)
+}
+
+// setOwners puts the registry in follow mode. Call before any registration.
+func (r *pidRegistry) setOwners(owners *proctree.Owners, fail func()) {
+	r.owners = owners
+	r.fail = fail
+	if r.detach == nil {
+		r.detach = r.detachPID
+	}
+}
+
+// detachPID drops pid's entry and releases its tables. It runs as the
+// owner transition's detach, under the owner lock, so a new owner never
+// coexists with the old one's tables.
+func (r *pidRegistry) detachPID(pid uint32) {
+	r.mu.Lock()
+	if e, ok := r.byPID[pid]; ok {
+		r.lru.Remove(e.elem)
+		delete(r.byPID, pid)
+	}
+	r.mu.Unlock()
+	if err := r.reg.Unregister(pid); err != nil {
+		r.mu.Lock()
+		r.stats.releaseFailed++
+		r.stats.lastErr = err.Error()
+		r.mu.Unlock()
+	}
+}
+
+// ownerFor is the one owner path for every registration entry point: it
+// reads the kernel's current generation of pid and adopts it under one hold
+// of the owner lock, running detach for a previous owner. Outside follow
+// mode every PID is its own owner. Never call it holding r.mu: a
+// transition's detach takes r.mu under the owner lock.
+func (r *pidRegistry) ownerFor(pid uint32) (proctree.Epoch, bool) {
+	return r.ownerForGen(pid, nil)
+}
+
+// ownerForGen is ownerFor for a caller that was authorized for one
+// generation (quota mode): the owner it captures must be exactly want, or
+// nothing is registered. Without this, a number that changed hands between
+// the authorization and the capture would register the new lifetime on the
+// old one's grant.
+func (r *pidRegistry) ownerForGen(pid uint32, want *proctree.Gen) (proctree.Epoch, bool) {
+	if r.owners == nil {
+		return 0, true
+	}
+	e, g, ok, err := r.owners.AcquireCurrent(pid, func() { r.detach(pid) })
+	if err == nil && ok && want != nil && g != *want {
+		r.mu.Lock()
+		r.stats.genMismatch++
+		r.mu.Unlock()
+		return 0, false
+	}
+	if err != nil {
+		if r.fail != nil {
+			r.fail()
+		}
+		return 0, false
+	}
+	if r.afterOwnerFor != nil {
+		r.afterOwnerFor(pid)
+	}
+	return e, ok
+}
+
+// underOwner runs fn under pid's owner lock while epoch e still owns pid, and
+// reports whether it ran. Every registry publication and completion in follow
+// mode goes through it, so nothing is published for an owner that is no
+// longer current. Outside follow mode it runs fn.
+func (r *pidRegistry) underOwner(pid uint32, e proctree.Epoch, fn func()) bool {
+	if r.owners == nil {
+		fn()
+		return true
+	}
+	ran, _ := r.owners.Fenced(pid, e, func() error { fn(); return nil })
+	return ran
+}
+
+// unregisterCounted is Unregister with its failure counted. Callers inside
+// underOwner use it directly: they already hold the owner lock.
+func (r *pidRegistry) unregisterCounted(pid uint32) {
+	if err := r.reg.Unregister(pid); err != nil {
+		r.mu.Lock()
+		r.stats.releaseFailed++
+		r.stats.lastErr = err.Error()
+		r.mu.Unlock()
+	}
+}
+
+// register runs the registrar for pid under epoch e.
+func (r *pidRegistry) register(pid uint32, e proctree.Epoch) (int, error) {
+	if r.owners == nil {
+		return r.reg.Register(pid)
+	}
+	return r.reg.RegisterFenced(pid, e, r.owners)
+}
+
+// release unregisters pid's tables if epoch e still owns it, so a release
+// queued for an old owner never removes a newer owner's tables.
+func (r *pidRegistry) release(pid uint32, e proctree.Epoch) error {
+	if r.owners == nil {
+		return r.reg.Unregister(pid)
+	}
+	_, err := r.owners.Fenced(pid, e, func() error { return r.reg.Unregister(pid) })
+	return err
 }
 
 const (
@@ -408,30 +612,61 @@ func newPIDRegistry(reg pidRegistrar, capacity int) *pidRegistry {
 // already has tables for it. First sighting of an unknown PID queues its
 // registration; every sighting refreshes its LRU position.
 //
-// O(1) and never blocks: it is called from Consumer.applyBatch, on the
-// goroutine draining the ringbuf, once per batch.
+// It is called from Consumer.applyBatch, on the goroutine draining the
+// ringbuf, once per batch. Outside follow mode it is O(1) and never blocks.
+// In follow mode it first asks the tracker who owns pid, an authoritative
+// query of a few syscalls (about 4 us, BenchmarkCurrent), which at the
+// shim's 100 ms drain cadence is a few hundred per second at most.
 //
 // A nil registry (every unit test that builds a Consumer directly, and any
 // build where registration could not be set up) answers "no tables", which is
 // the truth and makes StacksWalkedNoTables count rather than lie.
-func (r *pidRegistry) note(pid uint32) bool {
+func (r *pidRegistry) note(pid uint32) bool { return r.noteWith(pid, nil) }
+
+// noteGen is note for one authorized generation: nothing is queued unless
+// the owner it captures is gen. See ownerForGen.
+func (r *pidRegistry) noteGen(pid uint32, gen proctree.Gen) bool { return r.noteWith(pid, &gen) }
+
+func (r *pidRegistry) noteWith(pid uint32, want *proctree.Gen) bool {
 	if r == nil || pid == 0 {
 		return false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	// In follow mode the owner is taken on every batch: a cached entry may
+	// belong to an earlier lifetime of the PID that no lifecycle callback
+	// has retired yet. Outside follow mode this is free.
+	epoch, followed := r.ownerForGen(pid, want)
+	if !followed {
+		return false
+	}
+	var ready bool
+	r.underOwner(pid, epoch, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		ready = r.noteLocked(pid, epoch)
+	})
+	return ready
+}
+
+// noteLocked is note's bookkeeping, under the owner fence (follow mode) and
+// mu. An entry of another epoch is older than the current owner's and is
+// replaced.
+func (r *pidRegistry) noteLocked(pid uint32, epoch proctree.Epoch) bool {
 	if e, ok := r.byPID[pid]; ok {
-		r.lru.MoveToFront(e.elem)
-		return e.state == pidReady
+		if e.epoch == epoch {
+			r.lru.MoveToFront(e.elem)
+			return e.state == pidReady
+		}
+		r.lru.Remove(e.elem)
+		delete(r.byPID, pid)
 	}
 	if r.closed {
 		return false
 	}
-	e := &pidRegEntry{pid: pid, state: pidPending, enrolled: r.wasEnrolledLocked(pid)}
+	e := &pidRegEntry{pid: pid, epoch: epoch, state: pidPending, enrolled: r.wasEnrolledLocked(pid)}
 	e.elem = r.lru.PushFront(e)
 	r.byPID[pid] = e
 	r.evictLocked()
-	if !r.enqueueLocked(pidWork{pid: pid}) {
+	if !r.enqueueLocked(pidWork{pid: pid, epoch: epoch}) {
 		r.stats.requestsDropped++
 		// Forget the placeholder: a pending entry whose work was never queued
 		// would occupy a bounded slot forever and never become ready. Dropping
@@ -468,7 +703,7 @@ func (r *pidRegistry) evictLocked() {
 		// Only a PID that actually holds tables has anything to release. A
 		// pending one is handled by the worker, which finds it gone and
 		// releases whatever it just installed (see run).
-		if ve.state == pidReady && !r.enqueueLocked(pidWork{pid: ve.pid, release: true}) {
+		if ve.state == pidReady && !r.enqueueLocked(pidWork{pid: ve.pid, epoch: ve.epoch, release: true}) {
 			r.stats.requestsDropped++
 		}
 	}
@@ -498,17 +733,36 @@ func (r *pidRegistry) registerNow(pid uint32) (int, error) {
 	if r == nil || pid == 0 {
 		return 0, nil
 	}
-	n, err := r.reg.Register(pid)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	e, ok := r.byPID[pid]
-	if !ok {
-		e = &pidRegEntry{pid: pid, state: pidPending, enrolled: r.wasEnrolledLocked(pid)}
-		e.elem = r.lru.PushFront(e)
-		r.byPID[pid] = e
+	epoch, followed := r.ownerFor(pid)
+	if !followed {
+		return 0, nil
 	}
-	r.recordLocked(e, n, err)
-	r.evictLocked()
+	n, err := r.register(pid, epoch)
+	if r.beforeComplete != nil {
+		r.beforeComplete(pid)
+	}
+	if errors.Is(err, errStaleOwner) {
+		return 0, err
+	}
+	completed := r.underOwner(pid, epoch, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		e, ok := r.byPID[pid]
+		if ok && e.epoch != epoch {
+			r.lru.Remove(e.elem) // an older owner's entry
+			ok = false
+		}
+		if !ok {
+			e = &pidRegEntry{pid: pid, epoch: epoch, state: pidPending, enrolled: r.wasEnrolledLocked(pid)}
+			e.elem = r.lru.PushFront(e)
+			r.byPID[pid] = e
+		}
+		r.recordLocked(e, epoch, n, err)
+		r.evictLocked()
+	})
+	if !completed {
+		return 0, errStaleOwner // the transition's detach released what was built
+	}
 	return n, err
 }
 
@@ -569,53 +823,89 @@ func (r *pidRegistry) rememberEnrolledLocked(pid uint32) {
 //
 // The entry is marked enrolled either way, so a later walk that still finds
 // no tables is counted as the contradiction it is.
-func (r *pidRegistry) enroll(pid uint32) (enrollOutcome, error) {
+func (r *pidRegistry) enroll(pid uint32) (enrollOutcome, error) { return r.enrollWith(pid, nil) }
+
+// enrollGen is enroll for one authorized generation. See ownerForGen.
+func (r *pidRegistry) enrollGen(pid uint32, gen proctree.Gen) (enrollOutcome, error) {
+	return r.enrollWith(pid, &gen)
+}
+
+func (r *pidRegistry) enrollWith(pid uint32, want *proctree.Gen) (enrollOutcome, error) {
 	if r == nil || pid == 0 {
 		return enrollFailed, errors.New("gpuprobe: no unwind registry")
 	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return enrollFailed, errors.New("gpuprobe: consumer is closing")
+	epoch, followed := r.ownerForGen(pid, want)
+	if !followed {
+		return enrollFailed, errors.New("gpuprobe: pid is not followed, or not the authorized generation")
 	}
-	if e, ok := r.byPID[pid]; ok {
-		e.enrolled = true
-		r.lru.MoveToFront(e.elem)
-		state := e.state
-		r.mu.Unlock()
-		switch state {
-		case pidReady:
-			return enrollAlreadyHeld, nil
-		case pidPending:
-			return enrollInFlight, nil
-		default:
-			return enrollFailed, errors.New("gpuprobe: registration already failed for this pid")
+	var (
+		done    bool
+		outcome enrollOutcome
+		oerr    error
+	)
+	published := r.underOwner(pid, epoch, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.closed {
+			done, outcome, oerr = true, enrollFailed, errors.New("gpuprobe: consumer is closing")
+			return
 		}
+		if e, ok := r.byPID[pid]; ok {
+			if e.epoch == epoch {
+				e.enrolled = true
+				r.lru.MoveToFront(e.elem)
+				done = true
+				switch e.state {
+				case pidReady:
+					outcome = enrollAlreadyHeld
+				case pidPending:
+					outcome = enrollInFlight
+				default:
+					outcome, oerr = enrollFailed, errors.New("gpuprobe: registration already failed for this pid")
+				}
+				return
+			}
+			r.lru.Remove(e.elem) // an older owner's entry
+			delete(r.byPID, pid)
+		}
+		e := &pidRegEntry{pid: pid, epoch: epoch, state: pidPending, enrolled: true}
+		e.elem = r.lru.PushFront(e)
+		r.byPID[pid] = e
+		// Recorded before the compile, not after: this entry can be evicted
+		// while its tables are still being built, and the mark has to
+		// outlive it.
+		r.rememberEnrolledLocked(pid)
+		r.evictLocked()
+	})
+	if !published {
+		return enrollFailed, errStaleOwner
 	}
-	e := &pidRegEntry{pid: pid, state: pidPending, enrolled: true}
-	e.elem = r.lru.PushFront(e)
-	r.byPID[pid] = e
-	// Recorded before the compile, not after: this entry can be evicted while
-	// its tables are still being built, and the mark has to outlive it.
-	r.rememberEnrolledLocked(pid)
-	r.evictLocked()
-	r.mu.Unlock()
+	if done {
+		return outcome, oerr
+	}
 
-	n, err := r.reg.Register(pid)
+	n, err := r.register(pid, epoch)
+	if errors.Is(err, errStaleOwner) {
+		return enrollFailed, err
+	}
 
-	r.mu.Lock()
-	cur := r.byPID[pid]
-	r.recordLocked(cur, n, err)
-	// The bound pushed this PID out while its tables were being compiled;
-	// same hazard, and same remedy, as the worker's evictedMidFlight arm.
-	evictedMidFlight := cur == nil && err == nil && n > 0
-	r.mu.Unlock()
+	var evictedMidFlight bool
+	completed := r.underOwner(pid, epoch, func() {
+		r.mu.Lock()
+		cur := r.byPID[pid]
+		r.recordLocked(cur, epoch, n, err)
+		// The bound pushed this PID out while its tables were being
+		// compiled; same hazard, and same remedy, as the worker's arm.
+		evictedMidFlight = (cur == nil || cur.epoch != epoch) && err == nil && n > 0
+		r.mu.Unlock()
+		if evictedMidFlight {
+			r.unregisterCounted(pid)
+		}
+	})
+	if !completed {
+		return enrollFailed, errStaleOwner
+	}
 	if evictedMidFlight {
-		if uerr := r.reg.Unregister(pid); uerr != nil {
-			r.mu.Lock()
-			r.stats.releaseFailed++
-			r.mu.Unlock()
-		}
 		return enrollFailed, errors.New("gpuprobe: pid evicted while its tables were compiling")
 	}
 	if err != nil {
@@ -646,8 +936,21 @@ func (r *pidRegistry) enrolled(pid uint32) bool {
 // recordLocked folds one registration outcome into the entry and the counters.
 // Caller holds mu. e may be nil when the entry was evicted while the worker was
 // compiling.
-func (r *pidRegistry) recordLocked(e *pidRegEntry, n int, err error) {
+//
+// In follow mode a result applies only to the entry of the epoch it was built
+// for: a stale result neither marks a newer entry ready or failed nor erases
+// it, and a refused (stale) registration is not a failure.
+func (r *pidRegistry) recordLocked(e *pidRegEntry, epoch proctree.Epoch, n int, err error) {
+	if errors.Is(err, errStaleOwner) {
+		return
+	}
+	if r.owners != nil && e != nil && e.epoch != epoch {
+		e = nil
+	}
 	if err != nil || n == 0 {
+		if r.fail != nil && err != nil {
+			r.fail()
+		}
 		r.stats.failed++
 		if err != nil {
 			// Why, not just how many: a registration that fails because the
@@ -674,7 +977,7 @@ func (r *pidRegistry) run() {
 	defer r.wg.Done()
 	for w := range r.work {
 		if w.release {
-			if err := r.reg.Unregister(w.pid); err != nil {
+			if err := r.release(w.pid, w.epoch); err != nil {
 				r.mu.Lock()
 				r.stats.releaseFailed++
 				r.stats.lastErr = err.Error()
@@ -682,22 +985,22 @@ func (r *pidRegistry) run() {
 			}
 			continue
 		}
-		n, err := r.reg.Register(w.pid)
-		r.mu.Lock()
-		e := r.byPID[w.pid]
-		r.recordLocked(e, n, err)
-		evictedMidFlight := e == nil && err == nil && n > 0
-		r.mu.Unlock()
-		if evictedMidFlight {
-			// The bound pushed this PID out while its tables were being
-			// compiled. Nothing will ever release them otherwise, and the
-			// whole point of the bound is that nothing accumulates.
-			if uerr := r.reg.Unregister(w.pid); uerr != nil {
-				r.mu.Lock()
-				r.stats.releaseFailed++
-				r.mu.Unlock()
+		n, err := r.register(w.pid, w.epoch)
+		// Refused: the transition's detach already released this owner's
+		// state, and the new owner registers on its own.
+		r.underOwner(w.pid, w.epoch, func() {
+			r.mu.Lock()
+			e := r.byPID[w.pid]
+			r.recordLocked(e, w.epoch, n, err)
+			evictedMidFlight := (e == nil || e.epoch != w.epoch) && err == nil && n > 0
+			r.mu.Unlock()
+			if evictedMidFlight {
+				// The bound pushed this PID out while its tables were being
+				// compiled. Nothing will ever release them otherwise, and
+				// the whole point of the bound is that nothing accumulates.
+				r.unregisterCounted(w.pid)
 			}
-		}
+		})
 	}
 }
 
@@ -768,4 +1071,16 @@ func (r *pidRegistry) close() {
 	if c, ok := r.reg.(interface{ Close() error }); ok {
 		_ = c.Close()
 	}
+}
+
+// unwindTableStats reports the CFI tracker's poisoned commits and leaked
+// leases; zero for a registrar without one.
+func (r *pidRegistry) unwindTableStats() ehmaps.TrackerStats {
+	if r == nil {
+		return ehmaps.TrackerStats{}
+	}
+	if er, ok := r.reg.(*ehmapsRegistrar); ok && er.tracker != nil {
+		return er.tracker.Stats()
+	}
+	return ehmaps.TrackerStats{}
 }

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/dpsoft/perf-agent/unwind/ehcompile"
 )
 
@@ -158,5 +159,26 @@ func TestMarshalCFIEntryCarriesOffsetsTooBigForAnInt16(t *testing.T) {
 	}
 	if v := int32(binary.LittleEndian.Uint32(got[20:24])); v != -104 {
 		t.Fatalf("ra_offset round-tripped as %d, want -104", v)
+	}
+}
+
+// A missing outer or length map is the caller's mistake, and it must surface
+// as that error whatever the process may do. Checked after the inner map was
+// created, it is reached only with CAP_BPF, where it dereferenced nil.
+func TestPopulateCFIRefusesAMissingMapBeforeCreatingAny(t *testing.T) {
+	entries := []ehcompile.CFIEntry{{}}
+	for _, tc := range []struct {
+		name string
+		args PopulateCFIArgs
+	}{
+		{"no outer map", PopulateCFIArgs{TableID: 1, Entries: entries}},
+		{"no length map", PopulateCFIArgs{TableID: 1, Entries: entries, OuterMap: new(ebpf.Map)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := PopulateCFI(tc.args)
+			if !errors.Is(err, ErrMissingMap) {
+				t.Fatalf("PopulateCFI = %v, want ErrMissingMap", err)
+			}
+		})
 	}
 }

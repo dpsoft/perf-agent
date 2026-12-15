@@ -119,6 +119,11 @@ type cacheEntry struct {
 // Put and Get are O(1) amortized. It replaces the unbounded slice plus linear
 // scan the earlier prototype used, which was quadratic at snapshot time.
 //
+// Entries live in a slab, indexed by corrIndex: a window per process for the
+// correlation values vendors count up, so the common lookup hashes nothing.
+// The FIFO holds slab slots, and a slot is live for the sequence number its
+// entry carries; a free slot carries zero, which no position has.
+//
 // Put and Get do not deep-copy. A GPUKernelLaunch's LaunchContext.CPUStack
 // slice and Tags map are stored, and later returned, by reference: the value
 // Get returns shares backing arrays with the cache's own copy. This is the
@@ -128,8 +133,11 @@ type cacheEntry struct {
 type LaunchCache struct {
 	mu       sync.Mutex
 	cfg      LaunchCacheConfig
-	byCorr   map[CorrelationID]cacheEntry
-	order    *orderedFIFO[CorrelationID]
+	slab     []cacheEntry
+	free     []int32
+	live     int
+	index    corrIndex
+	order    *orderedFIFO[int32]
 	newestNs uint64
 	stats    LaunchCacheStats
 }
@@ -142,18 +150,38 @@ func NewLaunchCache(cfg LaunchCacheConfig) *LaunchCache {
 		cfg.MaxAdvanceNs = defaultMaxAdvanceNs
 	}
 	return &LaunchCache{
-		cfg:    cfg,
-		byCorr: make(map[CorrelationID]cacheEntry, cfg.Capacity),
-		order:  newOrderedFIFO[CorrelationID](cfg.Capacity),
+		cfg:   cfg,
+		slab:  make([]cacheEntry, 0, cfg.Capacity),
+		index: newCorrIndex(),
+		order: newOrderedFIFO[int32](cfg.Capacity),
 	}
 }
 
 // isLiveLocked answers orderedFIFO's isLive callback: a position is live
-// only if byCorr still holds an entry for id stamped with exactly seq. The
+// only if its slot still holds the entry stamped with exactly seq. The
 // caller must hold c.mu.
-func (c *LaunchCache) isLiveLocked(id CorrelationID, seq uint64) bool {
-	e, ok := c.byCorr[id]
-	return ok && e.seq == seq
+func (c *LaunchCache) isLiveLocked(slot int32, seq uint64) bool {
+	return c.slab[slot].seq == seq
+}
+
+// allocLocked returns a free slab slot. The caller must hold c.mu.
+func (c *LaunchCache) allocLocked() int32 {
+	if n := len(c.free); n > 0 {
+		slot := c.free[n-1]
+		c.free = c.free[:n-1]
+		return slot
+	}
+	c.slab = append(c.slab, cacheEntry{})
+	return int32(len(c.slab) - 1) //nolint:gosec // bounded by MaxCapacity
+}
+
+// removeLocked forgets the entry in slot. Clearing it drops its references
+// and marks it free. The caller must hold c.mu.
+func (c *LaunchCache) removeLocked(slot int32) {
+	c.index.del(c.slab[slot].launch.Correlation)
+	c.slab[slot] = cacheEntry{}
+	c.free = append(c.free, slot)
+	c.live--
 }
 
 // Put inserts or replaces the launch for its correlation ID. A repeated
@@ -165,11 +193,15 @@ func (c *LaunchCache) Put(l GPUKernelLaunch) {
 
 	c.observeTimestampLocked(l.TimeNs)
 
-	seq := c.order.insert(l.Correlation)
-	if _, exists := c.byCorr[l.Correlation]; exists {
+	slot, exists := c.index.get(l.Correlation)
+	if exists {
 		c.stats.Replaced++
+	} else {
+		slot = c.allocLocked()
+		c.index.set(l.Correlation, slot)
+		c.live++
 	}
-	c.byCorr[l.Correlation] = cacheEntry{launch: l, seq: seq}
+	c.slab[slot] = cacheEntry{launch: l, seq: c.order.insert(slot)}
 	c.evictLocked()
 }
 
@@ -198,18 +230,16 @@ func (c *LaunchCache) observeTimestampLocked(timeNs uint64) {
 func (c *LaunchCache) Get(id CorrelationID) (GPUKernelLaunch, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.byCorr[id]
+	slot, ok := c.index.get(id)
 	if !ok {
 		return GPUKernelLaunch{}, false
 	}
+	e := &c.slab[slot]
 	// A successful Get IS the join: this is the exact-correlation path, and
 	// the caller uses what it returns. Marking here rather than asking the
 	// caller to call back keeps the flag true by construction -- a join that
 	// forgot to report itself would make its own eviction look like a loss.
-	if !e.joined {
-		e.joined = true
-		c.byCorr[id] = e
-	}
+	e.joined = true
 	return e.launch, true
 }
 
@@ -228,9 +258,8 @@ func (c *LaunchCache) Get(id CorrelationID) (GPUKernelLaunch, bool) {
 func (c *LaunchCache) MarkJoined(id CorrelationID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e, ok := c.byCorr[id]; ok && !e.joined {
-		e.joined = true
-		c.byCorr[id] = e
+	if slot, ok := c.index.get(id); ok {
+		c.slab[slot].joined = true
 	}
 }
 
@@ -244,9 +273,11 @@ func (c *LaunchCache) MarkJoined(id CorrelationID) {
 func (c *LaunchCache) Entries() []GPUKernelLaunch {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]GPUKernelLaunch, 0, len(c.byCorr))
-	for _, e := range c.byCorr {
-		out = append(out, e.launch)
+	out := make([]GPUKernelLaunch, 0, c.live)
+	for i := range c.slab {
+		if c.slab[i].seq != 0 {
+			out = append(out, c.slab[i].launch)
+		}
 	}
 	return out
 }
@@ -254,14 +285,14 @@ func (c *LaunchCache) Entries() []GPUKernelLaunch {
 func (c *LaunchCache) Len() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.byCorr)
+	return c.live
 }
 
 func (c *LaunchCache) Stats() LaunchCacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.stats
-	s.Live = len(c.byCorr)
+	s.Live = c.live
 	s.Capacity = c.cfg.Capacity
 	return s
 }
@@ -271,33 +302,33 @@ func (c *LaunchCache) Stats() LaunchCacheStats {
 func (c *LaunchCache) evictLocked() {
 	if c.cfg.HorizonNs > 0 {
 		for {
-			id, ok := c.order.peekOldestLive(c.isLiveLocked)
+			slot, ok := c.order.peekOldestLive(c.isLiveLocked)
 			if !ok {
 				break
 			}
-			cur := c.byCorr[id] // guaranteed present: peekOldestLive just confirmed liveness
+			cur := &c.slab[slot] // live: peekOldestLive just confirmed it
 			if c.newestNs <= cur.launch.TimeNs || c.newestNs-cur.launch.TimeNs <= c.cfg.HorizonNs {
 				break
 			}
 			c.order.evictOldestLive(c.isLiveLocked)
-			delete(c.byCorr, id)
+			c.removeLocked(slot)
 			c.stats.EvictedHorizon++
 		}
 	}
-	for len(c.byCorr) > c.cfg.Capacity {
+	for c.live > c.cfg.Capacity {
 		if c.growLocked() {
 			continue
 		}
-		id, ok := c.order.evictOldestLive(c.isLiveLocked)
+		slot, ok := c.order.evictOldestLive(c.isLiveLocked)
 		if !ok {
 			break
 		}
-		// Read BEFORE the delete: the entry is what says whether this
+		// Read BEFORE the removal: the entry is what says whether this
 		// eviction cost anything.
-		if e, present := c.byCorr[id]; present && !e.joined {
+		if !c.slab[slot].joined {
 			c.stats.EvictedCapacityUnjoined++
 		}
-		delete(c.byCorr, id)
+		c.removeLocked(slot)
 		c.stats.EvictedCapacity++
 	}
 }
@@ -309,8 +340,8 @@ func (c *LaunchCache) growLocked() bool {
 	if c.cfg.Capacity >= c.cfg.MaxCapacity {
 		return false
 	}
-	id, ok := c.order.peekOldestLive(c.isLiveLocked)
-	if !ok || c.byCorr[id].joined {
+	slot, ok := c.order.peekOldestLive(c.isLiveLocked)
+	if !ok || c.slab[slot].joined {
 		return false
 	}
 	c.cfg.Capacity = min(2*c.cfg.Capacity, c.cfg.MaxCapacity)

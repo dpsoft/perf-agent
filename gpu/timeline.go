@@ -1620,7 +1620,13 @@ func (t *Timeline) Snapshot() Snapshot {
 	}
 
 	views := make([]ExecutionView, 0, len(execs))
-	matched := make(map[CorrelationID]struct{})
+	// Distinct launches matched, counted by the cache per correlation.
+	var matchedCount uint64
+	t.cache.beginMatchEpoch()
+	// The exact joins' launch copies share one allocation, made on the first
+	// join with room for every execution left, so it is never reallocated
+	// and the views' pointers into it stay valid.
+	var launches []GPUKernelLaunch
 	// The three gpu_serialized outcomes, counted where the view is BUILT and
 	// before any of the loop's `continue`s, so every execution is counted
 	// exactly once on every path through the join. That is what makes the sum
@@ -1694,12 +1700,17 @@ func (t *Timeline) Snapshot() Snapshot {
 		}
 
 		if exec.Correlation.Present() {
-			if l, ok := t.cache.Get(exec.Correlation); ok {
-				launch := l
-				view.Launch = &launch
+			if l, ok, first := t.cache.getMatched(exec.Correlation); ok {
+				if launches == nil {
+					launches = make([]GPUKernelLaunch, 0, len(execs)-i)
+				}
+				launches = append(launches, l)
+				view.Launch = &launches[len(launches)-1]
 				view.Join = JoinExact
 				stats.ExactExecutionJoinCount++
-				matched[exec.Correlation] = struct{}{}
+				if first {
+					matchedCount++
+				}
 				views = append(views, view)
 				continue
 			}
@@ -1763,11 +1774,12 @@ func (t *Timeline) Snapshot() Snapshot {
 			// lookup, so the cache does not otherwise learn that this entry
 			// was used -- and an entry that looks unused is counted as a lost
 			// attribution when it is eventually evicted (issue #137).
-			t.cache.MarkJoined(match.launch.Correlation)
+			if t.cache.markJoinedMatched(match.launch.Correlation) {
+				matchedCount++
+			}
 			if match.ambiguous {
 				stats.AmbiguousHeuristicMatchCount++
 			}
-			matched[match.launch.Correlation] = struct{}{}
 		} else {
 			stats.UnmatchedExecutionCount++
 			if match.outOfWindow {
@@ -1786,7 +1798,7 @@ func (t *Timeline) Snapshot() Snapshot {
 		views = append(views, view)
 	}
 
-	stats.MatchedLaunchCount = uint64(len(matched))
+	stats.MatchedLaunchCount = matchedCount
 	if stats.LaunchCount >= stats.MatchedLaunchCount {
 		stats.UnmatchedLaunchCount = stats.LaunchCount - stats.MatchedLaunchCount
 	}

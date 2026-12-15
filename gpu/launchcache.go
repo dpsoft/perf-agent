@@ -109,6 +109,9 @@ type cacheEntry struct {
 	// Reporting the first as the second is what made the capacity anomaly fire
 	// on healthy runs (issue #137).
 	joined bool
+	// matchedEpoch is the match epoch this launch was last counted in; see
+	// LaunchCache.beginMatchEpoch.
+	matchedEpoch uint64
 }
 
 // LaunchCache is a bounded FIFO of recent launches indexed by correlation ID.
@@ -140,6 +143,13 @@ type LaunchCache struct {
 	order    *orderedFIFO[int32]
 	newestNs uint64
 	stats    LaunchCacheStats
+
+	// matchEpoch numbers the snapshot counting distinct matched launches,
+	// and evictedMatched holds the correlations it counted whose entry has
+	// since gone, so a correlation is counted once per epoch even if its
+	// launch is evicted and put again while the snapshot runs.
+	matchEpoch     uint64
+	evictedMatched map[CorrelationID]struct{}
 }
 
 func NewLaunchCache(cfg LaunchCacheConfig) *LaunchCache {
@@ -150,10 +160,11 @@ func NewLaunchCache(cfg LaunchCacheConfig) *LaunchCache {
 		cfg.MaxAdvanceNs = defaultMaxAdvanceNs
 	}
 	return &LaunchCache{
-		cfg:   cfg,
-		slab:  make([]cacheEntry, 0, cfg.Capacity),
-		index: newCorrIndex(),
-		order: newOrderedFIFO[int32](cfg.Capacity),
+		cfg:            cfg,
+		slab:           make([]cacheEntry, 0, cfg.Capacity),
+		index:          newCorrIndex(),
+		order:          newOrderedFIFO[int32](cfg.Capacity),
+		evictedMatched: map[CorrelationID]struct{}{},
 	}
 }
 
@@ -178,6 +189,9 @@ func (c *LaunchCache) allocLocked() int32 {
 // removeLocked forgets the entry in slot. Clearing it drops its references
 // and marks it free. The caller must hold c.mu.
 func (c *LaunchCache) removeLocked(slot int32) {
+	if e := &c.slab[slot]; c.matchEpoch != 0 && e.matchedEpoch == c.matchEpoch {
+		c.evictedMatched[e.launch.Correlation] = struct{}{}
+	}
 	c.index.del(c.slab[slot].launch.Correlation)
 	c.slab[slot] = cacheEntry{}
 	c.free = append(c.free, slot)
@@ -194,14 +208,18 @@ func (c *LaunchCache) Put(l GPUKernelLaunch) {
 	c.observeTimestampLocked(l.TimeNs)
 
 	slot, exists := c.index.get(l.Correlation)
+	var matchedEpoch uint64
 	if exists {
 		c.stats.Replaced++
+		// The correlation was already counted this epoch if its previous
+		// launch was: matches are counted per correlation.
+		matchedEpoch = c.slab[slot].matchedEpoch
 	} else {
 		slot = c.allocLocked()
 		c.index.set(l.Correlation, slot)
 		c.live++
 	}
-	c.slab[slot] = cacheEntry{launch: l, seq: c.order.insert(slot)}
+	c.slab[slot] = cacheEntry{launch: l, seq: c.order.insert(slot), matchedEpoch: matchedEpoch}
 	c.evictLocked()
 }
 
@@ -261,6 +279,60 @@ func (c *LaunchCache) MarkJoined(id CorrelationID) {
 	if slot, ok := c.index.get(id); ok {
 		c.slab[slot].joined = true
 	}
+}
+
+// beginMatchEpoch starts counting distinct matched correlations afresh, for
+// one Timeline.Snapshot. Snapshots are serialized, so one epoch is open at
+// a time.
+func (c *LaunchCache) beginMatchEpoch() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.matchEpoch++
+	clear(c.evictedMatched)
+}
+
+// countMatchLocked reports whether the launch in slot is the first match of
+// its correlation in this epoch, and records it. The caller must hold c.mu.
+func (c *LaunchCache) countMatchLocked(slot int32) bool {
+	e := &c.slab[slot]
+	if e.matchedEpoch == c.matchEpoch {
+		return false
+	}
+	e.matchedEpoch = c.matchEpoch
+	_, counted := c.evictedMatched[e.launch.Correlation]
+	return !counted
+}
+
+// getMatched is Get for Timeline.Snapshot: it also reports whether this is
+// the first match of id in the current match epoch.
+func (c *LaunchCache) getMatched(id CorrelationID) (GPUKernelLaunch, bool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slot, ok := c.index.get(id)
+	if !ok {
+		return GPUKernelLaunch{}, false, false
+	}
+	e := &c.slab[slot]
+	e.joined = true
+	return e.launch, true, c.countMatchLocked(slot)
+}
+
+// markJoinedMatched is MarkJoined for Timeline.Snapshot: it also reports
+// whether this is the first match of id in the current match epoch. A
+// correlation the cache no longer holds was still matched, from the copy
+// Entries returned, and is counted once.
+func (c *LaunchCache) markJoinedMatched(id CorrelationID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slot, ok := c.index.get(id); ok {
+		c.slab[slot].joined = true
+		return c.countMatchLocked(slot)
+	}
+	if _, counted := c.evictedMatched[id]; counted {
+		return false
+	}
+	c.evictedMatched[id] = struct{}{}
+	return true
 }
 
 // Entries returns a snapshot of the launches currently live in the cache, in

@@ -31,7 +31,7 @@ The kernel floor is unchanged: Linux 6.2 and later (6.5 for
   hashing correlation strings in a map. Values that cannot go in a window
   (not canonical decimal, out of order, or far apart) still use the map, and
   a window's memory follows its live launches. With 64 processes launching
-  about 256,000 kernels a second (3 runs), `gpu-cuda-profile` used about 30%
+  about 30,000 kernels a second (3 runs), `gpu-cuda-profile` used about 30%
   less CPU time in user mode and 16% less peak memory. The time spent putting
   launches in the cache fell by about three quarters.
 
@@ -44,7 +44,7 @@ The kernel floor is unchanged: Linux 6.2 and later (6.5 for
 - `gpu-cuda-profile` merges executions with the same stack and labels into one
   sample, as perf-agent already does, so its memory grows with distinct stacks
   rather than with kernels. Totals and flame graphs are unchanged. In one test,
-  64 processes launching about 256,000 kernels a second for 20 s (3 runs):
+  64 processes launching about 30,000 kernels a second for 20 s (3 runs):
   - samples written: about 600,000 → 128;
   - peak RSS: about 1.09 GB → 335 MB;
   - CPU time in user mode: down by about a third.
@@ -57,7 +57,7 @@ The kernel floor is unchanged: Linux 6.2 and later (6.5 for
   at very high launch rates. When the launch cache fills with launches still
   waiting for their execution, it doubles in size, up to 16 times its default
   (1,048,576 launches), instead of evicting them. With 64 processes launching
-  about 256,000 kernels a second, the lost launches went from hundreds or
+  about 30,000 kernels a second, the lost launches went from hundreds or
   thousands per run to none, and peak memory rose by about 5% (roughly 1.0 GB
   to 1.06 GB). Above the ceiling the loss is still reported, now naming the
   capacity it happened at.

@@ -210,7 +210,7 @@ sidecar and should be stated in a pod spec rather than absorbed quietly.
 
 By default `gpu-cuda-profile` merges executions with the same stack and labels
 into one sample, so its memory grows with the distinct stacks, not with the
-kernels run. With 64 processes launching about 256,000 kernels a second, one
+kernels run. With 64 processes launching about 30,000 kernels a second, one
 sample per execution was more than half of its heap. Totals and flame graphs
 are the same either way.
 

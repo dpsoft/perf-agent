@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-15
+
+A performance release for GPU profiling. `gpu-cuda-profile` merges
+executions with the same stack into one sample, its launch cache no longer
+loses CPU stacks at high kernel rates, and joining launches to executions
+costs less. In one test, 64 processes launching about 30,000 kernels a
+second for 20 s (3 runs each), against 1.6.0:
+- CPU time in user mode: 5.85 s → 2.60 s (−56%);
+- CPU time in kernel mode: 1.40 s → 1.09 s (−22%);
+- peak RSS: 941 MB → 283 MB (−70%);
+- largest live heap: 538 MB → 141 MB (−74%);
+- launches that lost their CPU stack: 565 to 34,269 per run → none;
+- samples written: about 580,000 → 128.
+
+The kernel floor is unchanged: Linux 6.2 and later (6.5 for
+`--gpu-max-workers`).
+
 ### Changed
 
 - The GPU launch cache finds a launch by its correlation through a window per
@@ -14,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hashing correlation strings in a map. Values that cannot go in a window
   (not canonical decimal, out of order, or far apart) still use the map, and
   a window's memory follows its live launches. With 64 processes launching
-  about 256,000 kernels a second (3 runs), `gpu-cuda-profile` used about 30%
+  about 30,000 kernels a second (3 runs), `gpu-cuda-profile` used about 30%
   less CPU time in user mode and 16% less peak memory. The time spent putting
   launches in the cache fell by about three quarters.
 
@@ -27,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gpu-cuda-profile` merges executions with the same stack and labels into one
   sample, as perf-agent already does, so its memory grows with distinct stacks
   rather than with kernels. Totals and flame graphs are unchanged. In one test,
-  64 processes launching about 256,000 kernels a second for 20 s (3 runs):
+  64 processes launching about 30,000 kernels a second for 20 s (3 runs):
   - samples written: about 600,000 → 128;
   - peak RSS: about 1.09 GB → 335 MB;
   - CPU time in user mode: down by about a third.
@@ -40,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at very high launch rates. When the launch cache fills with launches still
   waiting for their execution, it doubles in size, up to 16 times its default
   (1,048,576 launches), instead of evicting them. With 64 processes launching
-  about 256,000 kernels a second, the lost launches went from hundreds or
+  about 30,000 kernels a second, the lost launches went from hundreds or
   thousands per run to none, and peak memory rose by about 5% (roughly 1.0 GB
   to 1.06 GB). Above the ceiling the loss is still reported, now naming the
   capacity it happened at.
@@ -817,7 +834,8 @@ interpreter — neither of which modifies the application being measured.
 
 - PGO examples: `create_llvm_prof` + rustc invocations so the cycle works end-to-end ([#18](https://github.com/dpsoft/perf-agent/pull/18)).
 
-[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/dpsoft/perf-agent/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/dpsoft/perf-agent/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/dpsoft/perf-agent/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/dpsoft/perf-agent/compare/v1.5.1...v1.5.2

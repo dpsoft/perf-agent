@@ -102,7 +102,7 @@ published image carries it, so there is nothing to build:
 ```bash
 # Take the shim out of the image that ships it. The image is a carrier, not
 # a program -- running it prints that and exits non-zero.
-id=$(podman create ghcr.io/dpsoft/perf-agent-shim:v1.6.0)
+id=$(podman create ghcr.io/dpsoft/perf-agent-shim:v1.7.0)
 podman cp "$id":/usr/local/lib/libperfagent-gpu-nvidia.so ./shim.so
 podman rm "$id"
 
@@ -210,7 +210,7 @@ sidecar and should be stated in a pod spec rather than absorbed quietly.
 
 By default `gpu-cuda-profile` merges executions with the same stack and labels
 into one sample, so its memory grows with the distinct stacks, not with the
-kernels run. With 64 processes launching about 256,000 kernels a second, one
+kernels run. With 64 processes launching about 30,000 kernels a second, one
 sample per execution was more than half of its heap. Totals and flame graphs
 are the same either way.
 

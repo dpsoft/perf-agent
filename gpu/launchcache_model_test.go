@@ -35,7 +35,7 @@ func (g *corrGen) draw(t *rapid.T) CorrelationID {
 	case 5: // backwards
 		value = strconv.FormatUint(rapid.Uint64Range(0, g.next[k]).Draw(t, "back"), 10)
 	case 6: // a large jump
-		g.next[k] += rapid.SampledFrom([]uint64{1 << 10, 1 << 20, 1 << 40}).Draw(t, "jump")
+		g.next[k] += rapid.SampledFrom([]uint64{100, 1000, 5000, 1 << 20, 1 << 40}).Draw(t, "jump")
 		value = strconv.FormatUint(g.next[k], 10)
 	case 7: // the pid is reused by a process whose counter starts again
 		g.next[k] = rapid.Uint64Range(0, 2).Draw(t, "restart")
@@ -65,7 +65,7 @@ func launchKeys(ls []GPUKernelLaunch) []string {
 // joins and counters, whatever the correlation values look like.
 func TestLaunchCacheMatchesTheMapIndexedModel(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		capacity := rapid.IntRange(1, 48).Draw(t, "capacity")
+		capacity := rapid.SampledFrom([]int{1, 2, 3, 8, 48, 300}).Draw(t, "capacity")
 		cfg := LaunchCacheConfig{Capacity: capacity}
 		if rapid.Bool().Draw(t, "grows") {
 			cfg.MaxCapacity = capacity * rapid.IntRange(1, 4).Draw(t, "growth")
@@ -80,7 +80,7 @@ func TestLaunchCacheMatchesTheMapIndexedModel(t *testing.T) {
 		gen := &corrGen{next: map[[2]string]uint64{}}
 		var now uint64
 
-		steps := rapid.IntRange(1, 400).Draw(t, "steps")
+		steps := rapid.IntRange(1, 1000).Draw(t, "steps")
 		for step := range steps {
 			switch rapid.IntRange(0, 9).Draw(t, "op") {
 			case 0, 1, 2, 3, 4:
@@ -117,6 +117,7 @@ func TestLaunchCacheMatchesTheMapIndexedModel(t *testing.T) {
 			if g, w := got.Len(), want.Len(); g != w {
 				t.Fatalf("step %d Len %d, model %d", step, g, w)
 			}
+			checkWindowBounds(t, got)
 		}
 		if g, w := launchKeys(got.Entries()), launchKeys(want.Entries()); !slices.Equal(g, w) {
 			t.Fatalf("final Entries:\n got %v\nwant %v", g, w)

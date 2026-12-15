@@ -1,13 +1,24 @@
 package gpu
 
+import (
+	"slices"
+	"strconv"
+)
+
 // corrIndex maps a correlation to its slot in LaunchCache's entry slab.
 //
 // Vendors hand out correlation values counting up per process, so most
 // lookups need no hash at all: each (backend, pid) gets a window, a ring of
 // slots indexed by value minus the oldest live value. A launch whose value
 // cannot go in a window -- not canonical decimal, below the window's oldest
-// live value, or too far ahead of it -- is kept in a map instead. A
-// correlation is in exactly one of the two.
+// live value, or so far ahead that the window would be mostly empty -- is
+// kept in a map instead. A correlation is in exactly one of the two.
+//
+// A window stays dense: it spends at most windowSparseFactor slots per live
+// value as it grows, gives slots back as its values are evicted, and when
+// the values left are too far apart to shrink around, it moves them into the
+// map and goes away. Its memory therefore follows its live values, as the
+// map's does, not the span of values a process has used.
 type corrIndex struct {
 	byPID    map[uint32][]*corrWindow
 	last     *corrWindow
@@ -20,6 +31,14 @@ const maxWindowSlots = 1 << 20
 
 const initialWindowSlots = 64
 
+// windowSparseFactor is how many slots a window may spend per live value.
+const windowSparseFactor = 16
+
+// windowLimit is the most slots a window may grow to while holding n values.
+func windowLimit(n int) int {
+	return max(initialWindowSlots, windowSparseFactor*n)
+}
+
 // corrWindow holds one process's live correlations, as slab indexes plus
 // one (zero is an empty slot), from base onward.
 type corrWindow struct {
@@ -28,7 +47,11 @@ type corrWindow struct {
 	base    uint64
 	head    int
 	count   int
-	slots   []int32
+	// end is one past the highest offset from base ever set since the
+	// window was last emptied, shrunk or advanced past it: every live value
+	// is below base+end.
+	end   int
+	slots []int32
 }
 
 func newCorrIndex() corrIndex {
@@ -107,8 +130,11 @@ func (x *corrIndex) set(id CorrelationID, slot int32) {
 func (x *corrIndex) del(id CorrelationID) {
 	if v, ok := canonicalValue(id.Value); ok {
 		if w := x.window(id); w != nil && w.del(v) {
-			if w.count == 0 {
+			switch {
+			case w.count == 0:
 				x.drop(w)
+			case len(w.slots) > 4*windowLimit(w.count):
+				x.compact(w)
 			}
 			return
 		}
@@ -116,14 +142,31 @@ func (x *corrIndex) del(id CorrelationID) {
 	delete(x.fallback, id)
 }
 
-// drop forgets an empty window, so processes that have gone cost nothing.
+// compact gives back the slots a window no longer needs. When its live
+// values span too much to shrink around, they move into the map, each
+// under the one spelling canonicalValue accepts for it, and the window goes.
+func (x *corrIndex) compact(w *corrWindow) {
+	if w.end <= 2*windowLimit(w.count) {
+		w.resize(max(w.end, windowLimit(w.count)))
+		return
+	}
+	mask := len(w.slots) - 1
+	for i := range w.end {
+		if s := w.slots[(w.head+i)&mask]; s != 0 {
+			id := CorrelationID{Backend: w.backend, PID: w.pid, Value: strconv.FormatUint(w.base+uint64(i), 10)}
+			x.fallback[id] = s - 1
+		}
+	}
+	x.drop(w)
+}
+
+// drop forgets a window, so processes that have gone cost nothing.
 func (x *corrIndex) drop(w *corrWindow) {
 	ws := x.byPID[w.pid]
-	for i, o := range ws {
-		if o == w {
-			ws = append(ws[:i], ws[i+1:]...)
-			break
-		}
+	if i := slices.Index(ws, w); i >= 0 {
+		// Delete clears the vacated element, so the list's spare capacity
+		// does not keep the window's slots reachable.
+		ws = slices.Delete(ws, i, i+1)
 	}
 	if len(ws) == 0 {
 		delete(x.byPID, w.pid)
@@ -156,7 +199,7 @@ func (w *corrWindow) set(v uint64, slot int32) bool {
 		if w.slots == nil {
 			w.slots = make([]int32, initialWindowSlots)
 		}
-		w.base, w.head = v, 0
+		w.base, w.head, w.end = v, 0, 0
 	}
 	if v < w.base {
 		return false
@@ -165,23 +208,34 @@ func (w *corrWindow) set(v uint64, slot int32) bool {
 	if off >= maxWindowSlots {
 		return false
 	}
-	if off >= uint64(len(w.slots)) {
-		w.grow(int(off) + 1)
+	if n := int(off) + 1; n > len(w.slots) {
+		if ringSize(n) > ringSize(windowLimit(w.count+1)) {
+			return false
+		}
+		w.resize(n)
 	}
 	w.slots[(w.head+int(off))&(len(w.slots)-1)] = slot + 1
 	w.count++
+	w.end = max(w.end, int(off)+1)
 	return true
 }
 
-// grow resizes the ring to the next power of two holding n slots.
-func (w *corrWindow) grow(n int) {
-	size := len(w.slots)
+// ringSize is the power of two a ring holding n slots is allocated at.
+func ringSize(n int) int {
+	size := initialWindowSlots
 	for size < n {
 		size *= 2
 	}
-	slots := make([]int32, size)
-	for i := range len(w.slots) {
-		slots[i] = w.slots[(w.head+i)&(len(w.slots)-1)]
+	return size
+}
+
+// resize reallocates the ring to hold n slots, n >= end, keeping every
+// live value at its offset from base.
+func (w *corrWindow) resize(n int) {
+	slots := make([]int32, ringSize(n))
+	mask := len(w.slots) - 1
+	for i := range w.end {
+		slots[i] = w.slots[(w.head+i)&mask]
 	}
 	w.slots, w.head = slots, 0
 }
@@ -202,6 +256,7 @@ func (w *corrWindow) del(v uint64) bool {
 	for w.slots[w.head] == 0 {
 		w.head = (w.head + 1) & mask
 		w.base++
+		w.end--
 	}
 	return true
 }

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The GPU launch cache finds a launch by its correlation through a window per
+  process, indexed by the value's offset from the oldest live one, instead of
+  hashing correlation strings in a map. Values that cannot go in a window
+  (not canonical decimal, out of order, or far apart) still use the map, and
+  a window's memory follows its live launches. With 64 processes launching
+  about 256,000 kernels a second (3 runs), `gpu-cuda-profile` used about 30%
+  less CPU time in user mode and 16% less peak memory. The time spent putting
+  launches in the cache fell by about three quarters.
+
 - `gpu-cuda-profile` merges executions with the same stack and labels into one
   sample, as perf-agent already does, so its memory grows with distinct stacks
   rather than with kernels. Totals and flame graphs are unchanged. In one test,

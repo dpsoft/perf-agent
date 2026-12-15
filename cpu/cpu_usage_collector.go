@@ -7,6 +7,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -16,12 +17,22 @@ import (
 	"github.com/dpsoft/perf-agent/metrics"
 )
 
+// recordReader is the part of *ringbuf.Reader the collector uses.
+type recordReader interface {
+	ReadInto(*ringbuf.Record) error
+	Flush() error
+	Close() error
+}
+
 type CPUUsageCollector struct {
-	objs         *cpuObjects
-	reader       *ringbuf.Reader
-	metrics      map[uint32]*PidMetrics
-	lastPollTime time.Time
-	root         uint32 // the followed root, in follow mode
+	reader  recordReader
+	done    chan struct{} // closed when the reader goroutine returns
+	readErr error         // why the reader stopped early; read after done
+
+	mu       sync.Mutex // guards the fields below
+	metrics  map[uint32]*PidMetrics
+	consumed uint64 // per-process records folded in
+	root     uint32 // the followed root, in follow mode
 }
 
 type CpuStat struct {
@@ -71,48 +82,72 @@ func NewCPUUsageCollector(objs *cpuObjects) (*CPUUsageCollector, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening ring buffer reader: %w", err)
 	}
-
-	return &CPUUsageCollector{
-		objs:         objs,
-		reader:       reader,
-		metrics:      make(map[uint32]*PidMetrics),
-		lastPollTime: time.Now(),
-	}, nil
+	return newCollector(reader), nil
 }
 
-func (c *CPUUsageCollector) ReadCPUUsage() error {
-	// Read all available events from the ring buffer
+func newCollector(r recordReader) *CPUUsageCollector {
+	return &CPUUsageCollector{reader: r, metrics: make(map[uint32]*PidMetrics)}
+}
+
+// Start runs the reader goroutine, which folds records in as they arrive
+// until Stop.
+func (c *CPUUsageCollector) Start() {
+	c.done = make(chan struct{})
+	go c.run()
+}
+
+func (c *CPUUsageCollector) run() {
+	defer close(c.done)
+	var rec ringbuf.Record
 	for {
-		rec, err := c.reader.Read()
-		if err != nil {
-			// No more events available (EAGAIN) or context cancelled
-			if errors.Is(err, ringbuf.ErrClosed) {
-				return err
+		if err := c.reader.ReadInto(&rec); err != nil {
+			if !errors.Is(err, ringbuf.ErrFlushed) && !errors.Is(err, ringbuf.ErrClosed) {
+				c.readErr = fmt.Errorf("PMU ring buffer read: %w", err)
 			}
-			// No events available, return without error
-			return nil
+			return
+		}
+		c.handle(rec.RawSample)
+	}
+}
+
+// Stop ends collection. freeze stops the producer and waits for handlers
+// already past its check; their records are then in the ring. Flush makes
+// the reader return everything pending and then ErrFlushed, so every record
+// submitted before the freeze is folded in before the reader closes. Any
+// error means the metrics may be incomplete: a freeze that did not confirm
+// the producer stopped, or a reader that stopped early on an error.
+// Collection ends either way.
+func (c *CPUUsageCollector) Stop(freeze func() error) error {
+	ferr := freeze()
+	if err := c.reader.Flush(); err != nil {
+		_ = c.reader.Close() // the read returns ErrClosed instead
+		<-c.done
+		return errors.Join(ferr, c.readErr, fmt.Errorf("flush PMU ring buffer: %w", err))
+	}
+	<-c.done
+	return errors.Join(ferr, c.readErr, c.reader.Close())
+}
+
+func (c *CPUUsageCollector) handle(raw []byte) {
+	switch len(raw) {
+	case int(unsafe.Sizeof(PidStat{})):
+		c.mu.Lock()
+		c.recordPidStat((*PidStat)(unsafe.Pointer(&raw[0])))
+		c.consumed++
+		c.mu.Unlock()
+
+	case int(unsafe.Sizeof(CpuStat{})):
+		cs := (*CpuStat)(unsafe.Pointer(&raw[0]))
+		if cs.Total > 0 {
+			pct := float64(cs.Busy) / float64(cs.Total) * 100
+			log.Printf("[CPU %d] %.2f%% busy (busy=%d, total=%d) at %s",
+				cs.CPU, pct, cs.Busy, cs.Total,
+				time.Unix(0, int64(cs.Timestamp)).Format(time.RFC3339Nano))
 		}
 
-		size := len(rec.RawSample)
-
-		switch size {
-		case int(unsafe.Sizeof(PidStat{})):
-			c.recordPidStat((*PidStat)(unsafe.Pointer(&rec.RawSample[0])))
-
-		case int(unsafe.Sizeof(CpuStat{})):
-			cs := (*CpuStat)(unsafe.Pointer(&rec.RawSample[0]))
-
-			if cs.Total > 0 {
-				pct := float64(cs.Busy) / float64(cs.Total) * 100
-				log.Printf("[CPU %d] %.2f%% busy (busy=%d, total=%d) at %s",
-					cs.CPU, pct, cs.Busy, cs.Total,
-					time.Unix(0, int64(cs.Timestamp)).Format(time.RFC3339Nano))
-			}
-
-		default:
-			log.Printf("Unexpected ringbuf size: %d bytes (PidStat=%d, CpuStat=%d)",
-				size, unsafe.Sizeof(PidStat{}), unsafe.Sizeof(CpuStat{}))
-		}
+	default:
+		log.Printf("Unexpected ringbuf size: %d bytes (PidStat=%d, CpuStat=%d)",
+			len(raw), unsafe.Sizeof(PidStat{}), unsafe.Sizeof(CpuStat{}))
 	}
 }
 
@@ -164,26 +199,25 @@ func (c *CPUUsageCollector) recordPidStat(ps *PidStat) {
 
 // GetMetrics returns the metrics for a specific PID
 func (c *CPUUsageCollector) GetMetrics(pid uint32) *PidMetrics {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.metrics[pid]
 }
 
 // GetAllMetrics returns all PID metrics
 func (c *CPUUsageCollector) GetAllMetrics() map[uint32]*PidMetrics {
-	return c.metrics
-}
-
-func (c *CPUUsageCollector) Close() error {
-	if c.reader != nil {
-		return c.reader.Close()
-	}
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.metrics)
 }
 
 // PrintMetricsRootFirst prints a targeted capture's per-PID blocks with
 // root first and the rest in PID order: in follow mode a targeted capture
 // holds the root and every followed descendant.
 func (c *CPUUsageCollector) PrintMetricsRootFirst(root uint32) {
-	metrics := c.GetAllMetrics()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	metrics := c.metrics
 	if len(metrics) == 0 {
 		fmt.Println("\nNo PMU metrics collected")
 		return
@@ -202,7 +236,9 @@ func (c *CPUUsageCollector) PrintMetricsRootFirst(root uint32) {
 // systemWide: true for system-wide mode, false for targeted PID mode
 // perPID: true to show per-PID breakdown in system-wide mode
 func (c *CPUUsageCollector) PrintMetrics(systemWide bool, perPID bool) {
-	metrics := c.GetAllMetrics()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	metrics := c.metrics
 
 	if len(metrics) == 0 {
 		fmt.Println("\nNo PMU metrics collected")
@@ -374,6 +410,8 @@ func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
 
 // GetSnapshot returns a metrics snapshot for export.
 func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	snapshot := metrics.NewMetricsSnapshot(systemWide)
 	snapshot.Root = c.root
 

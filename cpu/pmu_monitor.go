@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"time"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 
 	"github.com/dpsoft/perf-agent/internal/proctree"
 	"github.com/dpsoft/perf-agent/metrics"
@@ -15,12 +16,11 @@ import (
 
 // PMUMonitor handles PMU hardware counter monitoring
 type PMUMonitor struct {
-	objs        *cpuObjects
-	hwPerf      *HardwarePerfEvents
-	tp          link.Link
-	collector   *CPUUsageCollector
-	ticker      *time.Ticker
-	stopPolling chan struct{}
+	objs      *cpuObjects
+	hwPerf    *HardwarePerfEvents
+	tp        link.Link
+	collector *CPUUsageCollector
+	stop      func() error // ends collection once; later calls return the first result
 }
 
 // NewPMUMonitor creates a new PMU monitor.
@@ -116,35 +116,43 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		}
 	}
 
-	// Start polling goroutine
-	ticker := time.NewTicker(1 * time.Second)
-	stopPolling := make(chan struct{})
-
 	monitor := &PMUMonitor{
-		objs:        cpuObjs,
-		hwPerf:      hwPerf,
-		tp:          tp,
-		collector:   collector,
-		ticker:      ticker,
-		stopPolling: stopPolling,
+		objs:      cpuObjs,
+		hwPerf:    hwPerf,
+		tp:        tp,
+		collector: collector,
 	}
-
-	go monitor.pollLoop()
+	monitor.stop = sync.OnceValue(func() error { return collector.Stop(monitor.freeze) })
+	collector.Start()
 
 	return monitor, nil
 }
 
-func (m *PMUMonitor) pollLoop() {
-	for {
-		select {
-		case <-m.ticker.C:
-			if err := m.collector.ReadCPUUsage(); err != nil {
-				log.Printf("Error reading CPU usage: %v", err)
-			}
-		case <-m.stopPolling:
-			return
-		}
+// membarrierCmdGlobal is MEMBARRIER_CMD_GLOBAL: the kernel waits out an RCU
+// grace period before returning.
+const membarrierCmdGlobal = 1
+
+// freeze stops the sched_switch handler from producing records. It sets
+// pmu_frozen and then waits out an RCU grace period: the handler runs
+// inside an RCU read-side section, so every handler that may have read the
+// flag clear has returned, and every later one reads it set. An error means
+// a handler may still submit, so the result may be incomplete; on a
+// nohz_full kernel membarrier refuses the command and freeze says so.
+func (m *PMUMonitor) freeze() error {
+	if err := m.objs.PmuFrozen.Update(uint32(0), uint32(1), ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("freeze PMU handler: %w", err)
 	}
+	if _, _, errno := unix.Syscall(unix.SYS_MEMBARRIER, membarrierCmdGlobal, 0, 0); errno != 0 {
+		return fmt.Errorf("wait for running PMU handlers: membarrier: %w", errno)
+	}
+	return nil
+}
+
+// Stop ends collection: after it returns the metrics are final and every
+// record the handler submitted has been read. An error means the result may
+// be incomplete. Calling it again returns the same result.
+func (m *PMUMonitor) Stop() error {
+	return m.stop()
 }
 
 // PrintMetrics prints collected metrics
@@ -155,7 +163,11 @@ func (m *PMUMonitor) PrintMetricsRootFirst(root uint32) {
 
 // SetFollowRoot marks root as the followed root, so exported snapshots
 // carry it and console output prints it first.
-func (m *PMUMonitor) SetFollowRoot(root uint32) { m.collector.root = root }
+func (m *PMUMonitor) SetFollowRoot(root uint32) {
+	m.collector.mu.Lock()
+	m.collector.root = root
+	m.collector.mu.Unlock()
+}
 
 func (m *PMUMonitor) PrintMetrics(systemWide, perPID bool) {
 	m.collector.PrintMetrics(systemWide, perPID)
@@ -173,8 +185,9 @@ func (m *PMUMonitor) ExportMetrics(ctx context.Context, systemWide bool, exporte
 
 // Close releases all resources associated with the monitor
 func (m *PMUMonitor) Close() {
-	close(m.stopPolling)
-	m.ticker.Stop()
+	if err := m.Stop(); err != nil {
+		log.Printf("PMU: %v", err)
+	}
 	_ = m.tp.Close()
 	if m.hwPerf != nil {
 		_ = m.hwPerf.Close()

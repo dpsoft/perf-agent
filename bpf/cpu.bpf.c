@@ -4,6 +4,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "followed.h"
+#include "pmu_delta.h"
 
 // Task state flags from linux/sched.h -> // https://github.com/torvalds/linux/blob/v6.1/include/linux/sched.h#L84
 #define TASK_INTERRUPTIBLE   0x00000001
@@ -57,27 +58,31 @@ struct {
     __uint(max_entries, 128);
 } cache_misses_reader SEC(".maps");
 
-// Per-CPU arrays to store previous counter values for delta calculation
+// Per-CPU counter baselines, one validity domain per CPU.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __type(key, u32);
-    __type(value, u64);
+    __type(value, struct pmu_cpu_state);
     __uint(max_entries, 1);
-} prev_cycles SEC(".maps");
+} pmu_state SEC(".maps");
 
+// Set by userspace to stop the sched_switch handler at shutdown. The
+// handler runs inside an RCU read-side section, so once userspace has set
+// this and waited out a grace period, no handler can submit again.
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, u32);
-    __type(value, u64);
+    __type(value, u32);
     __uint(max_entries, 1);
-} prev_instructions SEC(".maps");
+} pmu_frozen SEC(".maps");
 
+// Per-CPU count of pid_stat_s records submitted to rb.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __type(key, u32);
     __type(value, u64);
     __uint(max_entries, 1);
-} prev_cache_misses SEC(".maps");
+} rb_submitted SEC(".maps");
 
 // Config flag: enable hardware counters (set from userspace)
 struct {
@@ -87,25 +92,14 @@ struct {
     __uint(max_entries, 1);
 } hw_counters_enabled SEC(".maps");
 
-// Helper: read counter and calculate delta since last read
-static __always_inline u64 read_counter_delta(void *reader_map, void *prev_map, u32 cpu) {
-    u32 key = 0;
-    struct bpf_perf_event_value val = {};
+// read_counter reads one counter on this CPU into *val; *err is the
+// helper's result.
+static __always_inline void read_counter(void *reader_map, u32 cpu, long *err, u64 *val)
+{
+    struct bpf_perf_event_value v = {};
 
-    long err = bpf_perf_event_read_value(reader_map, cpu, &val, sizeof(val));
-    if (err)
-        return 0;
-
-    u64 *prev = bpf_map_lookup_elem(prev_map, &key);
-    u64 delta = 0;
-
-    if (prev && val.counter > *prev)
-        delta = val.counter - *prev;
-
-    u64 current = val.counter;
-    bpf_map_update_elem(prev_map, &key, &current, BPF_ANY);
-
-    return delta;
+    *err = bpf_perf_event_read_value(reader_map, cpu, &v, sizeof(v));
+    *val = v.counter;
 }
 
 // System-wide mode: when true, profile all processes; when false, use PID filter
@@ -218,8 +212,8 @@ int BPF_PROG(handle_wakeup_new, struct task_struct *p)
     return 0;
 }
 
-SEC("tp_btf/sched_switch")
-int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_struct *next) {
+static __always_inline int on_switch(bool preempt, struct task_struct *prev, struct task_struct *next)
+{
     u64 now = bpf_ktime_get_ns();
     u32 cpu = bpf_get_smp_processor_id();
 
@@ -227,11 +221,17 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
     u32 key = 0;
     u32 *hw_enabled = bpf_map_lookup_elem(&hw_counters_enabled, &key);
 
-    u64 cycles = 0, instrs = 0, cache_miss = 0;
+    u64 hw[PMU_NR_EVENTS] = {};
     if (hw_enabled && *hw_enabled) {
-        cycles = read_counter_delta(&cpu_cycles_reader, &prev_cycles, cpu);
-        instrs = read_counter_delta(&cpu_instructions_reader, &prev_instructions, cpu);
-        cache_miss = read_counter_delta(&cache_misses_reader, &prev_cache_misses, cpu);
+        struct pmu_cpu_state *st = bpf_map_lookup_elem(&pmu_state, &key);
+        if (st) {
+            long err[PMU_NR_EVENTS];
+            u64 cur[PMU_NR_EVENTS];
+            read_counter(&cpu_cycles_reader, cpu, &err[0], &cur[0]);
+            read_counter(&cpu_instructions_reader, cpu, &err[1], &cur[1]);
+            read_counter(&cache_misses_reader, cpu, &err[2], &cur[2]);
+            pmu_advance(st, err, cur, hw);
+        }
     }
 
     // last_seen is a PERCPU_ARRAY: every slot exists from load time, holding
@@ -291,9 +291,9 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
                     bpf_map_delete_elem(&pid_runq_latency, &prev_pid);
                 }
 
-                ps->cycles = cycles;
-                ps->instructions = instrs;
-                ps->cache_misses = cache_miss;
+                ps->cycles = hw[0];
+                ps->instructions = hw[1];
+                ps->cache_misses = hw[2];
                 ps->timestamp = now;
 
                 // Use pre-computed task state classification
@@ -301,6 +301,10 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
                 ps->preempt = preempt ? 1 : 0;
 
                 bpf_ringbuf_submit(ps, 0);
+
+                u64 *submitted = bpf_map_lookup_elem(&rb_submitted, &key);
+                if (submitted)
+                    *submitted += 1;
             }
 
             // Track enqueue time for preempted tasks (for runqueue latency measurement)
@@ -315,6 +319,16 @@ int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_
     // Always update timestamp
     bpf_map_update_elem(&last_seen, &cpu, &now, BPF_ANY);
     return 0;
+}
+
+SEC("tp_btf/sched_switch")
+int BPF_PROG(handle_switch, bool preempt, struct task_struct *prev, struct task_struct *next)
+{
+    u32 key = 0;
+    u32 *frozen = bpf_map_lookup_elem(&pmu_frozen, &key);
+    if (!frozen || *frozen)
+        return 0;
+    return on_switch(preempt, prev, next);
 }
 
 char LICENSE[] SEC("license") = "GPL";

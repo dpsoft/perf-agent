@@ -122,7 +122,7 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		tp:        tp,
 		collector: collector,
 	}
-	monitor.stop = sync.OnceValue(func() error { return collector.Stop(monitor.freeze) })
+	monitor.stop = onceStop(collector, monitor.freeze)
 	collector.Start()
 
 	return monitor, nil
@@ -146,6 +146,12 @@ func (m *PMUMonitor) freeze() error {
 		return fmt.Errorf("wait for running PMU handlers: membarrier: %w", errno)
 	}
 	return nil
+}
+
+// onceStop returns a stop that ends c's collection on its first call and
+// returns that call's result on every call.
+func onceStop(c *CPUUsageCollector, freeze func() error) func() error {
+	return sync.OnceValue(func() error { return c.Stop(freeze) })
 }
 
 // Stop ends collection: after it returns the metrics are final and every

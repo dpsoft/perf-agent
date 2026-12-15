@@ -2,6 +2,7 @@ package cpu
 
 import (
 	"errors"
+	"io"
 	"slices"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ type fakeRing struct {
 	pending [][]byte
 	flushed bool
 	closed  bool
+	fail    error // returned once the pending records are read
 	log     []string
 }
 
@@ -54,6 +56,8 @@ func (f *fakeRing) ReadInto(rec *ringbuf.Record) error {
 			rec.RawSample = f.pending[0]
 			f.pending = f.pending[1:]
 			return nil
+		case f.fail != nil:
+			return f.fail
 		case f.flushed:
 			f.flushed = false
 			f.log = append(f.log, "flushed returned")
@@ -163,5 +167,26 @@ func TestSnapshotDuringCaptureIsRaceFree(t *testing.T) {
 	}
 	if got := totalSamples(c); got != 2000 {
 		t.Errorf("samples = %d, want 2000", got)
+	}
+}
+
+// A reader that ended on an error stopped folding records in, so whatever
+// it had is partial: Stop reports that error even when the freeze, the
+// flush and the close all succeed, and stopping again reports it again.
+func TestStopReportsAReaderThatFailed(t *testing.T) {
+	ring := newFakeRing()
+	ring.push(PidStat{TGID: 1, DeltaNs: 1000})
+	ring.fail = io.ErrUnexpectedEOF
+	c := newCollector(ring)
+	c.Start()
+
+	stop := onceStop(c, func() error { return nil })
+	for i := range 2 {
+		if err := stop(); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Stop #%d error = %v, want %v", i+1, err, io.ErrUnexpectedEOF)
+		}
+	}
+	if got := totalSamples(c); got != 1 {
+		t.Errorf("samples = %d, want 1", got)
 	}
 }

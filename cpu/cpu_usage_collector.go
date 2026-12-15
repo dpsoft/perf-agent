@@ -25,8 +25,9 @@ type recordReader interface {
 }
 
 type CPUUsageCollector struct {
-	reader recordReader
-	done   chan struct{} // closed when the reader goroutine returns
+	reader  recordReader
+	done    chan struct{} // closed when the reader goroutine returns
+	readErr error         // why the reader stopped early; read after done
 
 	mu       sync.Mutex // guards the fields below
 	metrics  map[uint32]*PidMetrics
@@ -101,7 +102,7 @@ func (c *CPUUsageCollector) run() {
 	for {
 		if err := c.reader.ReadInto(&rec); err != nil {
 			if !errors.Is(err, ringbuf.ErrFlushed) && !errors.Is(err, ringbuf.ErrClosed) {
-				log.Printf("PMU ring buffer read: %v", err)
+				c.readErr = fmt.Errorf("PMU ring buffer read: %w", err)
 			}
 			return
 		}
@@ -112,18 +113,19 @@ func (c *CPUUsageCollector) run() {
 // Stop ends collection. freeze stops the producer and waits for handlers
 // already past its check; their records are then in the ring. Flush makes
 // the reader return everything pending and then ErrFlushed, so every record
-// submitted before the freeze is folded in before the reader closes. A
-// freeze error means the producer was not confirmed stopped: it is returned,
-// and collection still ends.
+// submitted before the freeze is folded in before the reader closes. Any
+// error means the metrics may be incomplete: a freeze that did not confirm
+// the producer stopped, or a reader that stopped early on an error.
+// Collection ends either way.
 func (c *CPUUsageCollector) Stop(freeze func() error) error {
 	ferr := freeze()
 	if err := c.reader.Flush(); err != nil {
 		_ = c.reader.Close() // the read returns ErrClosed instead
 		<-c.done
-		return errors.Join(ferr, fmt.Errorf("flush PMU ring buffer: %w", err))
+		return errors.Join(ferr, c.readErr, fmt.Errorf("flush PMU ring buffer: %w", err))
 	}
 	<-c.done
-	return errors.Join(ferr, c.reader.Close())
+	return errors.Join(ferr, c.readErr, c.reader.Close())
 }
 
 func (c *CPUUsageCollector) handle(raw []byte) {

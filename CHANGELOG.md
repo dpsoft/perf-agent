@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   less CPU time in user mode and 16% less peak memory. The time spent putting
   launches in the cache fell by about three quarters.
 
+- A GPU timeline snapshot counts its matched launches on the launch cache's
+  own slots instead of in a set of correlation strings, and copies its exact
+  joins' launches into one allocation instead of one each. In the same test,
+  the time `gpu-cuda-profile` spent in snapshots fell by about 40% (0.44 s to
+  0.25 s); memory was unchanged.
+
 - `gpu-cuda-profile` merges executions with the same stack and labels into one
   sample, as perf-agent already does, so its memory grows with distinct stacks
   rather than with kernels. Totals and flame graphs are unchanged. In one test,

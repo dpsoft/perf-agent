@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 A performance release for GPU profiling. `gpu-cuda-profile` merges
 executions with the same stack into one sample, its launch cache no longer
 loses CPU stacks at high kernel rates, and joining launches to executions
-costs less. In one test, 64 processes launching about 256,000 kernels a
+costs less. In one test, 64 processes launching about 30,000 kernels a
 second for 20 s (3 runs each), against 1.6.0:
 - CPU time in user mode: 5.85 s → 2.60 s (−56%);
 - CPU time in kernel mode: 1.40 s → 1.09 s (−22%);

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-15
+
+A performance release for GPU profiling. `gpu-cuda-profile` merges
+executions with the same stack into one sample, its launch cache no longer
+loses CPU stacks at high kernel rates, and joining launches to executions
+costs less. In one test, 64 processes launching about 256,000 kernels a
+second for 20 s (3 runs each), against 1.6.0:
+- CPU time in user mode: 5.85 s → 2.60 s (−56%);
+- CPU time in kernel mode: 1.40 s → 1.09 s (−22%);
+- peak RSS: 941 MB → 283 MB (−70%);
+- largest live heap: 538 MB → 141 MB (−74%);
+- launches that lost their CPU stack: 565 to 34,269 per run → none;
+- samples written: about 580,000 → 128.
+
+The kernel floor is unchanged: Linux 6.2 and later (6.5 for
+`--gpu-max-workers`).
+
 ### Changed
 
 - The GPU launch cache finds a launch by its correlation through a window per
@@ -817,7 +834,8 @@ interpreter — neither of which modifies the application being measured.
 
 - PGO examples: `create_llvm_prof` + rustc invocations so the cycle works end-to-end ([#18](https://github.com/dpsoft/perf-agent/pull/18)).
 
-[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/dpsoft/perf-agent/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/dpsoft/perf-agent/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/dpsoft/perf-agent/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/dpsoft/perf-agent/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/dpsoft/perf-agent/compare/v1.5.1...v1.5.2

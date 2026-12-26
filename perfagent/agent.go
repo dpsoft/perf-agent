@@ -1090,8 +1090,11 @@ func (a *Agent) Stop(ctx context.Context) error {
 	if a.gpuProfiler != nil {
 		a.gpuProfiler.SetCapture(a.capture)
 	}
-	// Export PMU metrics
+	// Export PMU metrics, once collection has ended and every record is in.
 	if a.pmuMonitor != nil {
+		if err := a.pmuMonitor.Stop(); err != nil {
+			log.Printf("PMU metrics may be incomplete: %v", err)
+		}
 		if len(a.config.MetricsExporters) > 0 {
 			if err := a.pmuMonitor.ExportMetrics(ctx, a.config.SystemWide, a.config.MetricsExporters...); err != nil {
 				log.Printf("Failed to export metrics: %v", err)

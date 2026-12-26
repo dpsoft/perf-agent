@@ -26,6 +26,13 @@ type cpuFollowedVal struct {
 	ExecRev     uint32
 }
 
+type cpuPmuCpuState struct {
+	_     structs.HostLayout
+	Prev  [3]uint64
+	Valid uint32
+	Pad   uint32
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
@@ -38,10 +45,10 @@ const (
 	cpuMapLastSeen              = "last_seen"
 	cpuMapPidFilter             = "pid_filter"
 	cpuMapPidRunqLatency        = "pid_runq_latency"
-	cpuMapPrevCacheMisses       = "prev_cache_misses"
-	cpuMapPrevCycles            = "prev_cycles"
-	cpuMapPrevInstructions      = "prev_instructions"
+	cpuMapPmuFrozen             = "pmu_frozen"
+	cpuMapPmuState              = "pmu_state"
 	cpuMapRb                    = "rb"
+	cpuMapRbSubmitted           = "rb_submitted"
 	cpuMapWakeupTs              = "wakeup_ts"
 	cpuProgHandleSwitch         = "handle_switch"
 	cpuProgHandleWakeup         = "handle_wakeup"
@@ -109,10 +116,10 @@ type cpuMapSpecs struct {
 	LastSeen              *ebpf.MapSpec `ebpf:"last_seen"`
 	PidFilter             *ebpf.MapSpec `ebpf:"pid_filter"`
 	PidRunqLatency        *ebpf.MapSpec `ebpf:"pid_runq_latency"`
-	PrevCacheMisses       *ebpf.MapSpec `ebpf:"prev_cache_misses"`
-	PrevCycles            *ebpf.MapSpec `ebpf:"prev_cycles"`
-	PrevInstructions      *ebpf.MapSpec `ebpf:"prev_instructions"`
+	PmuFrozen             *ebpf.MapSpec `ebpf:"pmu_frozen"`
+	PmuState              *ebpf.MapSpec `ebpf:"pmu_state"`
 	Rb                    *ebpf.MapSpec `ebpf:"rb"`
+	RbSubmitted           *ebpf.MapSpec `ebpf:"rb_submitted"`
 	WakeupTs              *ebpf.MapSpec `ebpf:"wakeup_ts"`
 }
 
@@ -152,10 +159,10 @@ type cpuMaps struct {
 	LastSeen              *ebpf.Map `ebpf:"last_seen"`
 	PidFilter             *ebpf.Map `ebpf:"pid_filter"`
 	PidRunqLatency        *ebpf.Map `ebpf:"pid_runq_latency"`
-	PrevCacheMisses       *ebpf.Map `ebpf:"prev_cache_misses"`
-	PrevCycles            *ebpf.Map `ebpf:"prev_cycles"`
-	PrevInstructions      *ebpf.Map `ebpf:"prev_instructions"`
+	PmuFrozen             *ebpf.Map `ebpf:"pmu_frozen"`
+	PmuState              *ebpf.Map `ebpf:"pmu_state"`
 	Rb                    *ebpf.Map `ebpf:"rb"`
+	RbSubmitted           *ebpf.Map `ebpf:"rb_submitted"`
 	WakeupTs              *ebpf.Map `ebpf:"wakeup_ts"`
 }
 
@@ -169,10 +176,10 @@ func (m *cpuMaps) Close() error {
 		m.LastSeen,
 		m.PidFilter,
 		m.PidRunqLatency,
-		m.PrevCacheMisses,
-		m.PrevCycles,
-		m.PrevInstructions,
+		m.PmuFrozen,
+		m.PmuState,
 		m.Rb,
+		m.RbSubmitted,
 		m.WakeupTs,
 	)
 }

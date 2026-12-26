@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `--pmu` no longer charges a process for hardware counts it did not run
+  through. After a counter read failed, the next good read charged
+  everything counted across the gap to the process switching out, and the
+  first read on each CPU charged everything since the counters were opened.
+  Such slices are now unmeasured and charge nothing.
+- `--pmu` output is final when it is printed or exported: collection stops
+  first, and the records still in the ring buffer are read. Before, the
+  last records were lost, and reading the metrics while the reader was
+  still writing them could crash the agent.
+
 ## [1.7.0] - 2026-12-15
 
 A performance release for GPU profiling. `gpu-cuda-profile` merges

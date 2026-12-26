@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/dpsoft/perf-agent/metrics"
 )
 
 func sumPerCPU(t *testing.T, m *PMUMonitor) uint64 {
@@ -129,4 +131,21 @@ func TestTrackedProcessAccumulatesCounts(t *testing.T) {
 		}
 	}
 	t.Logf("avail %+v", m.avail)
+
+	p := m.GetMetricsSnapshot(false).Processes[uint32(pid)].PMU
+	if p == nil {
+		t.Fatal("no PMU figures in the snapshot")
+	}
+	if p.Status == metrics.PMUUnavailable || p.Events["cycles"].Status == metrics.PMUUnavailable {
+		t.Errorf("busy loop's counters unavailable: %+v", p)
+	}
+	if r, ok := p.Ratios["ipc"]; !ok || r.Value <= 0 {
+		t.Errorf("ipc = %+v, %v; want a positive measurement", r, ok)
+	}
+	for name, e := range p.Events {
+		if e.Status != metrics.PMUUnavailable && e.RunningNs == 0 {
+			t.Errorf("%s reported as %s with no running time", name, e.Status)
+		}
+	}
+	t.Logf("pmu %+v", *p)
 }

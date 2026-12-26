@@ -24,15 +24,30 @@ type recordReader interface {
 	Close() error
 }
 
+// pmuSource reads the hardware counter totals: per process, summed over
+// CPUs, and what they missed.
+type pmuSource interface {
+	Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error)
+}
+
 type CPUUsageCollector struct {
 	reader  recordReader
 	done    chan struct{} // closed when the reader goroutine returns
 	readErr error         // why the reader stopped early; read after done
 
+	source pmuSource                       // nil when hardware counters are off
+	avail  [pmuNrEvents]metrics.EventAvail // per event, whether it is counted
+
 	mu       sync.Mutex // guards the fields below
 	metrics  map[uint32]*PidMetrics
 	consumed uint64 // per-process records folded in
 	root     uint32 // the followed root, in follow mode
+	started  time.Time
+	// final is set once Stop has read the totals; they no longer change.
+	final   bool
+	stopped time.Time
+	totals  map[uint32]cpuPmuAcc
+	loss    metrics.PMULoss
 }
 
 type CpuStat struct {
@@ -89,6 +104,9 @@ func newCollector(r recordReader) *CPUUsageCollector {
 // Start runs the reader goroutine, which folds records in as they arrive
 // until Stop.
 func (c *CPUUsageCollector) Start() {
+	c.mu.Lock()
+	c.started = time.Now()
+	c.mu.Unlock()
 	c.done = make(chan struct{})
 	go c.run()
 }
@@ -110,19 +128,89 @@ func (c *CPUUsageCollector) run() {
 // Stop ends collection. freeze stops the producer and waits for handlers
 // already past its check; their records are then in the ring. Flush makes
 // the reader return everything pending and then ErrFlushed, so every record
-// submitted before the freeze is folded in before the reader closes. Any
-// error means the metrics may be incomplete: a freeze that did not confirm
-// the producer stopped, or a reader that stopped early on an error.
-// Collection ends either way.
+// submitted before the freeze is folded in before the reader closes. The
+// counter totals are read once, after that, and are final. Any error means
+// the metrics may be incomplete: a freeze that did not confirm the producer
+// stopped, a reader that stopped early on an error, or totals that could
+// not be read. Collection ends either way.
 func (c *CPUUsageCollector) Stop(freeze func() error) error {
 	ferr := freeze()
+	stopped := time.Now()
+	var rerr error
 	if err := c.reader.Flush(); err != nil {
 		_ = c.reader.Close() // the read returns ErrClosed instead
 		<-c.done
-		return errors.Join(ferr, c.readErr, fmt.Errorf("flush PMU ring buffer: %w", err))
+		rerr = fmt.Errorf("flush PMU ring buffer: %w", err)
+	} else {
+		<-c.done
+		rerr = c.reader.Close()
 	}
-	<-c.done
-	return errors.Join(ferr, c.readErr, c.reader.Close())
+	return errors.Join(ferr, c.readErr, rerr, c.readFinalTotals(ferr != nil, stopped))
+}
+
+// readFinalTotals reads the counter totals for the last time.
+func (c *CPUUsageCollector) readFinalTotals(freezeIncomplete bool, stopped time.Time) error {
+	var totals map[uint32]cpuPmuAcc
+	var loss metrics.PMULoss
+	var err error
+	if c.source != nil {
+		if totals, loss, err = c.source.Totals(); err != nil {
+			err = fmt.Errorf("read PMU totals: %w", err)
+		}
+	}
+	loss.FreezeIncomplete = freezeIncomplete
+	c.mu.Lock()
+	c.final, c.stopped, c.totals, c.loss = true, stopped, totals, loss
+	c.mu.Unlock()
+	return err
+}
+
+// currentTotals is the totals a snapshot reports: the final ones after
+// Stop, otherwise a read of the counts so far. Called with c.mu held.
+func (c *CPUUsageCollector) currentTotals() (map[uint32]cpuPmuAcc, metrics.PMULoss, time.Duration, bool) {
+	if c.source == nil {
+		return nil, metrics.PMULoss{}, 0, false
+	}
+	if c.final {
+		return c.totals, c.loss, c.stopped.Sub(c.started), true
+	}
+	totals, loss, err := c.source.Totals()
+	if err != nil {
+		log.Printf("read PMU totals: %v", err)
+		return nil, metrics.PMULoss{}, 0, false
+	}
+	return totals, loss, time.Since(c.started), true
+}
+
+// pmuCounters states one set of totals as metrics.
+func (c *CPUUsageCollector) pmuCounters(acc cpuPmuAcc, loss metrics.PMULoss, window time.Duration) *metrics.PMUCounters {
+	p := metrics.BuildPMU(metrics.PMUInput{
+		Avail:      c.avail,
+		Raw:        acc.Raw,
+		Estimate:   acc.Estimate,
+		Enabled:    acc.Enabled,
+		Running:    acc.Running,
+		Unmeasured: acc.Unmeasured,
+		Loss:       loss,
+		WindowNs:   uint64(max(window, 0)),
+	})
+	return &p
+}
+
+// legacyHardwareCounters is the HardwareCounterStats view of p: raw counts,
+// available only when cycles were measured.
+func legacyHardwareCounters(p *metrics.PMUCounters) metrics.HardwareCounterStats {
+	if p == nil || p.Events["cycles"].Status == metrics.PMUUnavailable {
+		return metrics.HardwareCounterStats{}
+	}
+	return metrics.HardwareCounterStats{
+		Available:    true,
+		Cycles:       p.Events["cycles"].Raw,
+		Instructions: p.Events["instructions"].Raw,
+		CacheMisses:  p.Events["cache_misses"].Raw,
+		IPC:          p.Ratios["ipc"].Value,
+		MissRate:     p.Ratios["cache_misses_per_kinstr"].Value,
+	}
 }
 
 func (c *CPUUsageCollector) handle(raw []byte) {
@@ -407,6 +495,7 @@ func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapsho
 	defer c.mu.Unlock()
 	snapshot := metrics.NewMetricsSnapshot(systemWide)
 	snapshot.Root = c.root
+	totals, loss, window, counted := c.currentTotals()
 
 	for pid, m := range c.metrics {
 		pm := &metrics.ProcessMetrics{
@@ -438,26 +527,30 @@ func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapsho
 				IOWaitCount:    m.IOWaitCount,
 			},
 		}
-
-		// Hardware counters
-		if m.TotalCycles > 0 || m.TotalInstructions > 0 {
-			pm.HardwareCounters = metrics.HardwareCounterStats{
-				Available:    true,
-				Cycles:       m.TotalCycles,
-				Instructions: m.TotalInstructions,
-				CacheMisses:  m.TotalCacheMisses,
-			}
-			if m.TotalCycles > 0 {
-				pm.HardwareCounters.IPC = float64(m.TotalInstructions) / float64(m.TotalCycles)
-			}
-			if m.TotalInstructions > 0 {
-				pm.HardwareCounters.MissRate = float64(m.TotalCacheMisses) / float64(m.TotalInstructions) * 1000
-			}
-		}
-
 		snapshot.AddProcess(pid, pm)
 	}
+	if !counted {
+		return snapshot
+	}
 
+	var sum cpuPmuAcc
+	for pid, acc := range totals {
+		if _, ok := snapshot.Processes[pid]; !ok {
+			snapshot.AddProcess(pid, &metrics.ProcessMetrics{PID: pid})
+		}
+		for e := range pmuNrEvents {
+			sum.Raw[e] += acc.Raw[e]
+			sum.Estimate[e] += acc.Estimate[e]
+			sum.Enabled[e] += acc.Enabled[e]
+			sum.Running[e] += acc.Running[e]
+			sum.Unmeasured[e] += acc.Unmeasured[e]
+		}
+	}
+	for pid, pm := range snapshot.Processes {
+		pm.PMU = c.pmuCounters(totals[pid], loss, window)
+		pm.HardwareCounters = legacyHardwareCounters(pm.PMU)
+	}
+	snapshot.Admitted = c.pmuCounters(sum, loss, window)
 	return snapshot
 }
 

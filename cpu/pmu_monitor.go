@@ -131,6 +131,10 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		tp:        tp,
 		collector: collector,
 	}
+	if hwPerf != nil {
+		collector.source = monitor
+		collector.avail = avail
+	}
 	monitor.stop = onceStop(collector, monitor.freeze)
 	collector.Start()
 
@@ -155,6 +159,46 @@ func (m *PMUMonitor) freeze() error {
 		return fmt.Errorf("wait for running PMU handlers: membarrier: %w", errno)
 	}
 	return nil
+}
+
+// Totals reads every process's counter totals, summed over CPUs, and the
+// loss counts.
+func (m *PMUMonitor) Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error) {
+	totals := make(map[uint32]cpuPmuAcc)
+	var (
+		tgid uint32
+		per  []cpuPmuAcc
+	)
+	it := m.objs.PmuAccMap.Iterate()
+	for it.Next(&tgid, &per) {
+		var sum cpuPmuAcc
+		for _, a := range per {
+			for e := range pmuNrEvents {
+				sum.Raw[e] += a.Raw[e]
+				sum.Estimate[e] += a.Estimate[e]
+				sum.Enabled[e] += a.Enabled[e]
+				sum.Running[e] += a.Running[e]
+				sum.Unmeasured[e] += a.Unmeasured[e]
+			}
+		}
+		totals[tgid] = sum
+	}
+	if err := it.Err(); err != nil {
+		return nil, metrics.PMULoss{}, fmt.Errorf("read pmu_acc_map: %w", err)
+	}
+
+	var stats []cpuPmuStats
+	if err := m.objs.PmuStatsMap.Lookup(uint32(0), &stats); err != nil {
+		return nil, metrics.PMULoss{}, fmt.Errorf("read pmu_stats_map: %w", err)
+	}
+	var loss metrics.PMULoss
+	for _, s := range stats {
+		loss.ReadErrors += s.ReadErrors
+		loss.Gaps += s.Gaps
+		loss.GapEnabledNs += s.GapEnabledNs
+		loss.InsertFailures += s.InsertFailures
+	}
+	return totals, loss, nil
 }
 
 // onceStop returns a stop that ends c's collection on its first call and

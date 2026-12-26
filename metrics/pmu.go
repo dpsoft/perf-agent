@@ -97,6 +97,10 @@ type PMUInput struct {
 // the PMU: too few counters for the group, every time it was enabled.
 const neverScheduled = "never scheduled"
 
+// noMeasuredSlice is the reason for an event with no enabled time at all:
+// the process never ran in a slice whose counts were measured.
+const noMeasuredSlice = "no measured slice"
+
 // BuildPMU states each event as a measurement or as unavailable, never as a
 // 0 standing for unknown, and derives the ratios its operands support.
 func BuildPMU(in PMUInput) PMUCounters {
@@ -116,6 +120,8 @@ func BuildPMU(in PMUInput) PMUCounters {
 		switch {
 		case !a.Present:
 			e.Status, e.Reason = PMUUnavailable, a.Reason
+		case in.Enabled[i] == 0:
+			e.Status, e.Reason = PMUUnavailable, noMeasuredSlice
 		case in.Running[i] == 0:
 			e.Status, e.Reason = PMUUnavailable, neverScheduled
 		default:

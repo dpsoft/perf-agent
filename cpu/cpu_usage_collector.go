@@ -181,7 +181,10 @@ func (c *CPUUsageCollector) readFinalTotals(freezeIncomplete bool, stopped time.
 }
 
 // currentTotals is the totals a snapshot reports: the final ones after
-// Stop, otherwise a read of the counts so far. Called with c.mu held.
+// Stop, otherwise a read of the counts so far. That read copies each
+// per-CPU value while the handler may be adding a slice to it, so its
+// fields need not come from the same slices: it is marked a live read.
+// Called with c.mu held.
 func (c *CPUUsageCollector) currentTotals() (map[uint32]cpuPmuAcc, metrics.PMULoss, time.Duration, bool) {
 	if c.source == nil {
 		return nil, metrics.PMULoss{}, 0, false
@@ -194,6 +197,7 @@ func (c *CPUUsageCollector) currentTotals() (map[uint32]cpuPmuAcc, metrics.PMULo
 		log.Printf("read PMU totals: %v", err)
 		return nil, metrics.PMULoss{}, 0, false
 	}
+	loss.LiveRead = true
 	return totals, loss, time.Since(c.started), true
 }
 

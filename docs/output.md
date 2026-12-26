@@ -34,9 +34,18 @@ standing for "unknown":
 - A multiplexed event prints its raw count, then the count scaled to the
   whole time it was enabled, per slice, and the share of that time it ran:
   `Total Cache Misses: 30 (estimate 120, counted 25.0% of the time)`.
+- The estimate covers only slices where the event ran at least once. An
+  event that was also enabled in slices where it never ran is marked
+  incomplete: `(estimate 60, counted 50.0% of the time; incomplete:
+  estimate leaves out slices where it never ran)`.
 - If slices were lost (a failed read, a gap, or a process that found no
   room in the accumulation map), an `Incomplete:` line counts them, and
   every figure is marked incomplete.
+- Figures read while the capture is still counting (before it stops) are
+  marked incomplete too, `read while still counting`: the totals are
+  copied while they are being updated, so one process's events need not
+  cover the same slices. The figures at the end of a capture are read
+  after counting stops.
 
 With `-a`, the system-wide block sums the processes the capture admitted
 (every process except the idle task and kernel threads), not all CPU
@@ -53,7 +62,8 @@ name, including `auto`, writes the text.
   "processes": [
     {
       "pid": 357, "comm": "myapp", "status": "ok",
-      "loss": {"read_errors": 0, "gaps": 0, "gap_enabled_ns": 0, "insert_failures": 0, "freeze_incomplete": false},
+      "loss": {"read_errors": 0, "gaps": 0, "gap_enabled_ns": 0, "insert_failures": 0, "freeze_incomplete": false,
+               "live_read": false},
       "events": {
         "cycles": {"status": "ok", "raw": 1433439984, "estimate": 1433439984, "coverage": 1,
                    "enabled_ns": 282771728, "running_ns": 282771728, "unmeasured_ns": 0},

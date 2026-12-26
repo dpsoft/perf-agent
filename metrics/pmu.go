@@ -32,18 +32,21 @@ func worse(a, b PMUStatus) PMUStatus {
 // PMULoss counts what the totals miss. Read errors and gaps are slices
 // charged to no one; insert failures are slices of a process that found no
 // room in the accumulation map; FreezeIncomplete means the handler may have
-// kept counting after the totals were read.
+// kept counting after the totals were read; LiveRead means they were read
+// while counting went on, so one process's figures may come from different
+// slices.
 type PMULoss struct {
 	ReadErrors       uint64
 	Gaps             uint64
 	GapEnabledNs     uint64
 	InsertFailures   uint64
 	FreezeIncomplete bool
+	LiveRead         bool
 }
 
 // Any reports whether anything was lost.
 func (l PMULoss) Any() bool {
-	return l.ReadErrors > 0 || l.Gaps > 0 || l.InsertFailures > 0 || l.FreezeIncomplete
+	return l.ReadErrors > 0 || l.Gaps > 0 || l.InsertFailures > 0 || l.FreezeIncomplete || l.LiveRead
 }
 
 // PMUEvent is one event's totals for one process. Raw is what the counter
@@ -97,6 +100,11 @@ type PMUInput struct {
 // the PMU: too few counters for the group, every time it was enabled.
 const neverScheduled = "never scheduled"
 
+// partlyUnmeasured is the reason a measured event is incomplete when it was
+// enabled in slices where it never ran: no count from other slices can stand
+// for those, so the estimate covers only the slices it ran in.
+const partlyUnmeasured = "estimate leaves out slices where it never ran"
+
 // noMeasuredSlice is the reason for an event with no enabled time at all:
 // the process never ran in a slice whose counts were measured.
 const noMeasuredSlice = "no measured slice"
@@ -126,7 +134,14 @@ func BuildPMU(in PMUInput) PMUCounters {
 			e.Status, e.Reason = PMUUnavailable, neverScheduled
 		default:
 			e.Status, e.Raw, e.Estimate = measuredStatus, in.Raw[i], in.Estimate[i]
-			out.Status = measuredStatus
+			if in.Unmeasured[i] > 0 {
+				e.Status, e.Reason = PMUIncomplete, partlyUnmeasured
+			}
+			if out.Status == PMUUnavailable {
+				out.Status = e.Status
+			} else {
+				out.Status = worse(out.Status, e.Status)
+			}
 		}
 		out.Events[a.Name] = e
 	}

@@ -54,6 +54,7 @@ type pmuJSONLoss struct {
 	GapEnabledNs     uint64 `json:"gap_enabled_ns"`
 	InsertFailures   uint64 `json:"insert_failures"`
 	FreezeIncomplete bool   `json:"freeze_incomplete"`
+	LiveRead         bool   `json:"live_read"`
 }
 
 // pmuJSONEvent leaves raw, estimate and coverage out when the event is
@@ -83,6 +84,7 @@ func toJSONCounters(p *PMUCounters) pmuJSONCounters {
 			GapEnabledNs:     p.Loss.GapEnabledNs,
 			InsertFailures:   p.Loss.InsertFailures,
 			FreezeIncomplete: p.Loss.FreezeIncomplete,
+			LiveRead:         p.Loss.LiveRead,
 		},
 		Events: make(map[string]pmuJSONEvent, len(p.Events)),
 		Ratios: make(map[string]pmuJSONRatio, len(p.Ratios)),

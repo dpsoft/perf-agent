@@ -31,7 +31,11 @@ func WriteHardwareCounters(w io.Writer, p *PMUCounters, aggregate bool) {
 		}
 		v := fmt.Sprintf("%d", e.Raw)
 		if e.RunningNs < e.EnabledNs {
-			v += fmt.Sprintf(" (estimate %d, counted %.1f%% of the time)", e.Estimate, e.Coverage()*100)
+			v += fmt.Sprintf(" (estimate %d, counted %.1f%% of the time", e.Estimate, e.Coverage()*100)
+			if e.Reason != "" {
+				v += "; incomplete: " + e.Reason
+			}
+			v += ")"
 		}
 		line(label, v)
 	}
@@ -52,6 +56,9 @@ func WriteHardwareCounters(w io.Writer, p *PMUCounters, aggregate bool) {
 		s := fmt.Sprintf("%d read errors, %d gaps, %d map insert failures", l.ReadErrors, l.Gaps, l.InsertFailures)
 		if l.FreezeIncomplete {
 			s += ", counting may not have stopped before the totals were read"
+		}
+		if l.LiveRead {
+			s += ", read while still counting"
 		}
 		_, _ = fmt.Fprintf(w, "  Incomplete: %s\n", s)
 	}

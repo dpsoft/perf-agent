@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dpsoft/perf-agent/metrics"
 )
@@ -104,6 +105,33 @@ func TestSnapshotMarksAFailedFreezeIncomplete(t *testing.T) {
 	}
 	if p.Ratios["ipc"].Status != metrics.PMUIncomplete {
 		t.Errorf("ipc = %+v, want incomplete", p.Ratios["ipc"])
+	}
+}
+
+// Before Stop the handler is still writing the totals while they are
+// copied, so a snapshot then cannot claim they agree: it is incomplete,
+// marked as read while counting. After Stop the same totals are ok.
+func TestSnapshotBeforeStopIsALiveRead(t *testing.T) {
+	src := &fakeTotals{totals: map[uint32]cpuPmuAcc{7: measuredAcc(100, 250, 3, 1)}}
+	c, ring := newTotalsCollector(src)
+	c.Start()
+	ring.push(PidStat{TGID: 7, DeltaNs: 1000})
+
+	var p *metrics.PMUCounters
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if pm := c.GetSnapshot(false).Processes[7]; pm != nil {
+			p = pm.PMU
+			break
+		}
+	}
+	if p == nil || p.Status != metrics.PMUIncomplete || !p.Loss.LiveRead {
+		t.Fatalf("live PMU = %+v, want incomplete and marked as a live read", p)
+	}
+
+	_ = c.Stop(func() error { return nil })
+	p = c.GetSnapshot(false).Processes[7].PMU
+	if p.Status != metrics.PMUOK || p.Loss.LiveRead {
+		t.Errorf("final PMU = %+v, want ok", p)
 	}
 }
 

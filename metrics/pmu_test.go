@@ -36,6 +36,11 @@ func drawInput(t *rapid.T) PMUInput {
 				in.Raw[i] = rapid.Uint64Range(1, 1e12).Draw(t, "raw")
 			}
 			in.Estimate[i] = in.Raw[i] * (in.Enabled[i] / in.Running[i])
+			if rapid.Bool().Draw(t, "partly unmeasured") {
+				// Slices where it never ran, beside the ones it ran in.
+				in.Unmeasured[i] = rapid.Uint64Range(1, 1e9).Draw(t, "unmeasured")
+				in.Enabled[i] += in.Unmeasured[i]
+			}
 		}
 	}
 	if rapid.Bool().Draw(t, "loss") {
@@ -80,7 +85,8 @@ func TestPMURatiosOnlyFromMeasuredOperands(t *testing.T) {
 }
 
 // An event that never ran on the PMU is unavailable, whatever its raw count
-// says, and loss makes every measured event incomplete.
+// says. Loss makes every measured event incomplete, and so does enabled
+// time the counter never ran in: its estimate cannot cover those slices.
 func TestPMUStatusRules(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		in := drawInput(t)
@@ -100,6 +106,10 @@ func TestPMUStatusRules(t *testing.T) {
 			case lossy:
 				if e.Status != PMUIncomplete {
 					t.Fatalf("%s with loss: %+v", name, e)
+				}
+			case in.Unmeasured[i] > 0:
+				if e.Status != PMUIncomplete || e.Reason != "estimate leaves out slices where it never ran" {
+					t.Fatalf("%s partly unmeasured: %+v", name, e)
 				}
 			default:
 				if e.Status != PMUOK || e.Raw != in.Raw[i] || e.Estimate != in.Estimate[i] {
@@ -137,5 +147,58 @@ func TestPMUProcessStatus(t *testing.T) {
 	some.Loss = PMULoss{FreezeIncomplete: true}
 	if got := BuildPMU(some).Status; got != PMUIncomplete {
 		t.Errorf("with an incomplete freeze: status %s, want incomplete", got)
+	}
+	some.Loss = PMULoss{LiveRead: true}
+	if got := BuildPMU(some).Status; got != PMUIncomplete {
+		t.Errorf("read while counting: status %s, want incomplete", got)
+	}
+}
+
+// A process is as trustworthy as its least trustworthy measured event.
+func TestPMUProcessStatusFollowsItsEvents(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		in := drawInput(t)
+		out := BuildPMU(in)
+		want := PMUUnavailable
+		for _, e := range out.Events {
+			if e.Status == PMUUnavailable {
+				continue
+			}
+			if want == PMUUnavailable {
+				want = e.Status
+			} else {
+				want = worse(want, e.Status)
+			}
+		}
+		if out.Status != want {
+			t.Fatalf("process status %s, events %+v", out.Status, out.Events)
+		}
+	})
+}
+
+// One slice where cache misses never ran, then one where they ran half the
+// time: the estimate covers the second slice only, so it is incomplete,
+// and so is every ratio over it.
+func TestPMUEstimateWithAnUnmeasuredSliceIsIncomplete(t *testing.T) {
+	in := PMUInput{Avail: allPresent()}
+	for i := range 4 {
+		in.Raw[i], in.Estimate[i], in.Enabled[i], in.Running[i] = 100, 100, 1000, 1000
+	}
+	in.Raw[2], in.Running[2] = 30, 500
+	in.Estimate[2] = 60
+	in.Unmeasured[2] = 1000
+	in.Enabled[2] = 2000
+	out := BuildPMU(in)
+	if e := out.Events["cache_misses"]; e.Status != PMUIncomplete || e.Reason == "" {
+		t.Errorf("cache misses = %+v, want incomplete with a reason", e)
+	}
+	if out.Events["cycles"].Status != PMUOK {
+		t.Errorf("cycles = %+v, want ok", out.Events["cycles"])
+	}
+	if out.Status != PMUIncomplete {
+		t.Errorf("process status %s, want incomplete", out.Status)
+	}
+	if r := out.Ratios["cache_misses_per_kinstr"]; r.Status != PMUIncomplete {
+		t.Errorf("cache misses per kinstr = %+v, want incomplete", r)
 	}
 }

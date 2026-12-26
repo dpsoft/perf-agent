@@ -73,7 +73,7 @@ func TestPMUJSONShape(t *testing.T) {
 		t.Errorf("ratio of an unavailable event: %v", ratios)
 	}
 	loss := p["loss"].(map[string]any)
-	if loss["gaps"] != 0.0 || loss["freeze_incomplete"] != false {
+	if loss["gaps"] != 0.0 || loss["freeze_incomplete"] != false || loss["live_read"] != false {
 		t.Errorf("loss: %v", loss)
 	}
 }

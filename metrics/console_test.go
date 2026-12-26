@@ -132,6 +132,27 @@ func TestConsoleIncompleteSaysWhatWasLost(t *testing.T) {
 	}
 }
 
+func TestConsoleLiveReadSaysSo(t *testing.T) {
+	in := fullInput()
+	in.Loss = PMULoss{LiveRead: true}
+	out := consoleOut(t, targeted(pmuOf(in)), false)
+	if !strings.Contains(out, "  Incomplete: 0 read errors, 0 gaps, 0 map insert failures, read while still counting\n") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestConsolePartlyUnmeasuredSaysWhy(t *testing.T) {
+	in := fullInput()
+	in.Running[2] = 500
+	in.Unmeasured[2] = 500
+	in.Estimate[2] = 60
+	out := consoleOut(t, targeted(pmuOf(in)), false)
+	want := "  Total Cache Misses: 30 (estimate 60, counted 50.0% of the time; incomplete: estimate leaves out slices where it never ran)\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
 // The system-wide block sums the admitted processes and says so; with no
 // counters it says why instead of printing zeros.
 func TestConsoleSystemWideUsesTheAdmittedBlock(t *testing.T) {

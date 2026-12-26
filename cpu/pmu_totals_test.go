@@ -48,8 +48,7 @@ func newTotalsCollector(src *fakeTotals) (*CPUUsageCollector, *fakeRing) {
 	ring := newFakeRing()
 	src.ring = ring
 	c := newCollector(ring)
-	c.source = src
-	c.avail = allAvail()
+	c.useCounters(src, allAvail())
 	return c, ring
 }
 
@@ -192,5 +191,24 @@ func TestCollectorPrintsTheCounterFigures(t *testing.T) {
 	out = captureStdout(t, func() { c.PrintMetrics(true, false) })
 	if !strings.Contains(out, "  Scope: admitted processes\n") || !strings.Contains(out, "  Total Cycles:           100\n") {
 		t.Errorf("system-wide output:\n%s", out)
+	}
+}
+
+// With no counters at all the snapshot still says, per event, why.
+func TestNoCountersStillSaysWhy(t *testing.T) {
+	ring := newFakeRing()
+	c := newCollector(ring)
+	var avail [pmuNrEvents]metrics.EventAvail
+	for i, ev := range hwEvents {
+		avail[i] = metrics.EventAvail{Name: ev.name, Reason: "no such device"}
+	}
+	c.useCounters(nil, avail)
+	c.Start()
+	ring.push(PidStat{TGID: 7, DeltaNs: 1000})
+	_ = c.Stop(func() error { return nil })
+
+	p := c.GetSnapshot(false).Processes[7].PMU
+	if p == nil || p.Status != metrics.PMUUnavailable || p.Events["cycles"].Reason != "no such device" {
+		t.Fatalf("PMU = %+v, want unavailable with the open error", p)
 	}
 }

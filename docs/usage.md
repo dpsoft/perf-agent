@@ -557,7 +557,7 @@ for concurrent writers with separate lock directories.
 | `--unwind` | Stack unwinding strategy: `fp` \| `dwarf` \| `auto` (auto routes to dwarf; the hybrid walker covers FP-safe code via the FP path) | `auto` |
 | `--profile-output` | Output path for CPU profile | auto-named |
 | `--offcpu-output` | Output path for off-CPU profile | auto-named |
-| `--pmu-output` | Output path for PMU metrics (`auto` for auto-named) | stdout |
+| `--pmu-output` | Output path for PMU metrics (`auto` for auto-named). A path ending in `.json` writes JSON; see [PMU output](output.md#pmu-hardware-counters) | stdout |
 | `--flamegraph-output` | Also write a self-contained interactive HTML flame graph of the profile (`auto` for auto-named). Requires `--profile`, `--offcpu` or `--gpu`. | - |
 | `--perf-data-output` | Also emit a Linux kernel-format `perf.data` (consumable by `perf script`, FlameGraph, hotspot, AutoFDO `create_llvm_prof`, …). Requires `--profile`. | - |
 | `--tag key=value` | Add tag to profile (repeatable) | - |

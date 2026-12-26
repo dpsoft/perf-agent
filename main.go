@@ -5,9 +5,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -259,6 +261,17 @@ func validateGPUSampleFlags() error {
 	return nil
 }
 
+// pmuExporter writes PMU metrics to w: as JSON when path ends in .json,
+// otherwise as the console text.
+func pmuExporter(path string, perPID bool, w io.Writer) metrics.Exporter {
+	if filepath.Ext(path) == ".json" {
+		return &metrics.PMUJSONExporter{Writer: w}
+	}
+	e := metrics.NewConsoleExporter(perPID)
+	e.Writer = w
+	return e
+}
+
 // pmuOutputPath is the file PMU metrics are written to, with an automatic
 // name resolved, or "" when they go to stdout or PMU is off.
 func pmuOutputPath() string {
@@ -493,17 +506,17 @@ func buildOptions() []perfagent.Option {
 
 	if *flagPMU {
 		opts = append(opts, perfagent.WithPMU())
-		exporter := metrics.NewConsoleExporter(*flagPerPID)
+		var w io.Writer = os.Stdout
 		if pmuPath != "" {
 			f, err := os.Create(pmuPath)
 			if err != nil {
 				log.Fatalf("Failed to create PMU output file: %v", err)
 			}
 			pmuFile = f
-			exporter.Writer = f
+			w = f
 			fmt.Printf("PMU metrics will be written to %s\n", pmuPath)
 		}
-		opts = append(opts, perfagent.WithMetricsExporter(exporter))
+		opts = append(opts, perfagent.WithMetricsExporter(pmuExporter(pmuPath, *flagPerPID, w)))
 	}
 
 	// Per-PID validation

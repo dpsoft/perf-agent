@@ -132,8 +132,9 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		collector: collector,
 	}
 	if hwPerf != nil {
-		collector.source = monitor
-		collector.avail = avail
+		collector.useCounters(monitor, avail)
+	} else {
+		collector.useCounters(nil, avail)
 	}
 	monitor.stop = onceStop(collector, monitor.freeze)
 	collector.Start()

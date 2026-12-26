@@ -95,6 +95,23 @@ func NewCPUUsageCollector(objs *cpuObjects) (*CPUUsageCollector, error) {
 	return newCollector(reader), nil
 }
 
+// noCounters is the source when no hardware counter could be opened: no
+// totals, so every figure is unavailable with the reason in avail.
+type noCounters struct{}
+
+func (noCounters) Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error) {
+	return nil, metrics.PMULoss{}, nil
+}
+
+// useCounters makes snapshots carry hardware counter figures read from
+// src, or, with src nil, figures stating why none could be counted.
+func (c *CPUUsageCollector) useCounters(src pmuSource, avail [pmuNrEvents]metrics.EventAvail) {
+	if src == nil {
+		src = noCounters{}
+	}
+	c.source, c.avail = src, avail
+}
+
 func newCollector(r recordReader) *CPUUsageCollector {
 	return &CPUUsageCollector{reader: r, metrics: make(map[uint32]*PidMetrics)}
 }

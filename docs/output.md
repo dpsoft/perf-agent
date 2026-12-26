@@ -13,6 +13,70 @@ Output files are auto-named by process name + timestamp + profile type:
 
 Process name comes from `/proc/<pid>/comm`. Override with `--profile-output` / `--offcpu-output`.
 
+## PMU hardware counters
+
+`--pmu` opens one perf group per CPU: cycles leads, and instructions,
+cache misses and branch misses join it, so the kernel puts them on the PMU
+together and ratios between them (IPC, misses per 1K instructions) come
+from the same slices. Counts are charged to a process when one of its
+threads switches out. A slice still running when counting stops is
+charged to no one, so a task that never switches out during the capture
+counts little or nothing.
+
+Every figure is either a measurement or stated as unavailable, never a 0
+standing for "unknown":
+
+- An event the CPU cannot count (a VM without a PMU, an event the CPU
+  lacks) prints `not available (<reason>)`, with the error from
+  `perf_event_open`. The other events still count.
+- An event that was enabled but never on the PMU (too few hardware
+  counters for the group) is `not available (never scheduled)`.
+- A multiplexed event prints its raw count, then the count scaled to the
+  whole time it was enabled, per slice, and the share of that time it ran:
+  `Total Cache Misses: 30 (estimate 120, counted 25.0% of the time)`.
+- If slices were lost (a failed read, a gap, or a process that found no
+  room in the accumulation map), an `Incomplete:` line counts them, and
+  every figure is marked incomplete.
+
+With `-a`, the system-wide block sums the processes the capture admitted
+(every process except the idle task and kernel threads), not all CPU
+activity, and says so in a `Scope:` line.
+
+`--pmu-output <file>.json` writes the same figures as JSON. Any other
+name, including `auto`, writes the text.
+
+```json
+{
+  "scope": "process",
+  "window_ns": 2010484259,
+  "excludes": "slices still running when counting stopped; counts are charged when a task switches out",
+  "processes": [
+    {
+      "pid": 357, "comm": "myapp", "status": "ok",
+      "loss": {"read_errors": 0, "gaps": 0, "gap_enabled_ns": 0, "insert_failures": 0, "freeze_incomplete": false},
+      "events": {
+        "cycles": {"status": "ok", "raw": 1433439984, "estimate": 1433439984, "coverage": 1,
+                   "enabled_ns": 282771728, "running_ns": 282771728, "unmeasured_ns": 0},
+        "branch_misses": {"status": "unavailable", "enabled_ns": 0, "running_ns": 0,
+                          "unmeasured_ns": 0, "reason": "operation not supported"}
+      },
+      "ratios": {"ipc": {"status": "ok", "value": 5.12}}
+    }
+  ]
+}
+```
+
+- `status` is `ok`, `incomplete` (slices were lost; see `loss`) or
+  `unavailable` (with a `reason`). An unavailable event has no `raw`,
+  `estimate` or `coverage`.
+- `estimate` scales each slice's count by enabled over running time;
+  `coverage` is running over enabled time. `enabled_ns` sums CPU time
+  over the process's threads, so it can exceed `window_ns`.
+- A ratio is present only when both of its events were measured and the
+  denominator counted something. Its `status` is the worse of the two.
+- With `-a` there is an `admitted` block with the sum over processes, and
+  `scope` is `admitted processes`.
+
 ## pprof fidelity
 
 CPU and off-CPU profiles are full-fidelity pprof: every `Mapping` carries the absolute path, GNU build-id, and file offsets; every `Location` is keyed by file offset (not symbol name) so cross-run diffing and sample-PGO converters work. `[kernel]` and `[jit]` sentinels handle the special cases. Tags from `--tag key=value` land as profile-level comments; k8s identity labels (when running in a pod) attach per-sample.

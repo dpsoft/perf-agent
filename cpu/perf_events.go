@@ -89,7 +89,7 @@ func (h *HardwarePerfEvents) openEvent(e int, open func(cpu int, config uint64, 
 		}
 		fd, err := open(cpu, hwEvents[e].config, group)
 		if err != nil {
-			h.closeEvent(e)
+			_ = h.closeEvent(e) // the open error is the one to report
 			return fmt.Errorf("CPU %d: %w", cpu, err)
 		}
 		h.fds[e][i] = fd

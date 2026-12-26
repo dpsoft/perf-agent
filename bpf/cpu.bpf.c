@@ -94,12 +94,14 @@ struct {
 
 // read_counter reads one counter on this CPU into *val; *err is the
 // helper's result.
-static __always_inline void read_counter(void *reader_map, u32 cpu, long *err, u64 *val)
+static __always_inline void read_counter(void *reader_map, u32 cpu, long *err, struct pmu_read *val)
 {
     struct bpf_perf_event_value v = {};
 
     *err = bpf_perf_event_read_value(reader_map, cpu, &v, sizeof(v));
-    *val = v.counter;
+    val->counter = v.counter;
+    val->enabled = v.enabled;
+    val->running = v.running;
 }
 
 // System-wide mode: when true, profile all processes; when false, use PID filter
@@ -221,16 +223,16 @@ static __always_inline int on_switch(bool preempt, struct task_struct *prev, str
     u32 key = 0;
     u32 *hw_enabled = bpf_map_lookup_elem(&hw_counters_enabled, &key);
 
-    u64 hw[PMU_NR_EVENTS] = {};
+    struct pmu_delta hw[PMU_NR_EVENTS] = {};
     if (hw_enabled && *hw_enabled) {
         struct pmu_cpu_state *st = bpf_map_lookup_elem(&pmu_state, &key);
         if (st) {
-            long err[PMU_NR_EVENTS];
-            u64 cur[PMU_NR_EVENTS];
+            long err[PMU_NR_EVENTS] = {};
+            struct pmu_read cur[PMU_NR_EVENTS] = {};
             read_counter(&cpu_cycles_reader, cpu, &err[0], &cur[0]);
             read_counter(&cpu_instructions_reader, cpu, &err[1], &cur[1]);
             read_counter(&cache_misses_reader, cpu, &err[2], &cur[2]);
-            pmu_advance(st, err, cur, hw);
+            pmu_advance(st, 0b0111, err, cur, hw);
         }
     }
 
@@ -291,9 +293,9 @@ static __always_inline int on_switch(bool preempt, struct task_struct *prev, str
                     bpf_map_delete_elem(&pid_runq_latency, &prev_pid);
                 }
 
-                ps->cycles = hw[0];
-                ps->instructions = hw[1];
-                ps->cache_misses = hw[2];
+                ps->cycles = hw[0].dc;
+                ps->instructions = hw[1].dc;
+                ps->cache_misses = hw[2].dc;
                 ps->timestamp = now;
 
                 // Use pre-computed task state classification

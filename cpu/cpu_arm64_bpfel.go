@@ -27,8 +27,13 @@ type cpuFollowedVal struct {
 }
 
 type cpuPmuCpuState struct {
-	_     structs.HostLayout
-	Prev  [3]uint64
+	_    structs.HostLayout
+	Prev [4]struct {
+		_       structs.HostLayout
+		Counter uint64
+		Enabled uint64
+		Running uint64
+	}
 	Valid uint32
 	Pad   uint32
 }

@@ -26,6 +26,29 @@ struct pmu_cpu_state {
     u32 _pad;
 };
 
+struct pmu_div_ctx {
+    u64 hi, lo, c, rem, q;
+};
+
+// pmu_div_step is one bit of a 128-by-64 long division, most significant
+// bit first. It runs under bpf_loop so the verifier checks it once rather
+// than once per iteration.
+static long pmu_div_step(u64 idx, void *data)
+{
+    struct pmu_div_ctx *d = data;
+    int i = 127 - (int)idx;
+    u64 top = d->rem >> 63;
+    u64 bit = i >= 64 ? (d->hi >> (i - 64)) & 1 : (d->lo >> i) & 1;
+
+    d->rem = (d->rem << 1) | bit;
+    if (top || d->rem >= d->c) {
+        d->rem -= d->c;
+        if (i < 64)
+            d->q |= 1ULL << i;
+    }
+    return 0;
+}
+
 // pmu_mul_hi_div returns (r*b)/c for r < c, exactly. r*b may need 128
 // bits, so the product is formed in 32-bit limbs and divided one bit at a
 // time; the quotient is below b, so it fits in 64 bits.
@@ -35,21 +58,14 @@ static __always_inline u64 pmu_mul_hi_div(u64 r, u64 b, u64 c)
     u64 bl = b & 0xffffffff, bh = b >> 32;
     u64 ll = rl * bl, lh = rl * bh, hl = rh * bl, hh = rh * bh;
     u64 mid = (ll >> 32) + (lh & 0xffffffff) + (hl & 0xffffffff);
-    u64 lo = (ll & 0xffffffff) | (mid << 32);
-    u64 hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+    struct pmu_div_ctx d = {
+        .hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32),
+        .lo = (ll & 0xffffffff) | (mid << 32),
+        .c = c,
+    };
 
-    u64 rem = 0, q = 0;
-    for (int i = 127; i >= 0; i--) {
-        u64 top = rem >> 63;
-        u64 bit = i >= 64 ? (hi >> (i - 64)) & 1 : (lo >> i) & 1;
-        rem = (rem << 1) | bit;
-        if (top || rem >= c) {
-            rem -= c;
-            if (i < 64)
-                q |= 1ULL << i;
-        }
-    }
-    return q;
+    bpf_loop(128, pmu_div_step, &d, 0);
+    return d.q;
 }
 
 // pmu_mul_div returns a*b/c without wrapping, or 0 when c is 0. The common
@@ -105,6 +121,35 @@ static __always_inline bool pmu_advance(struct pmu_cpu_state *st, u32 mask,
     }
     st->valid = 1;
     return measured;
+}
+
+// pmu_acc is one process's counter totals on one CPU.
+struct pmu_acc {
+    u64 raw[PMU_NR_EVENTS];
+    u64 estimate[PMU_NR_EVENTS];
+    u64 enabled[PMU_NR_EVENTS];
+    u64 running[PMU_NR_EVENTS];
+    u64 unmeasured[PMU_NR_EVENTS];
+};
+
+// pmu_accumulate adds one measured slice to acc. Raw counts always add. A
+// counter that ran for part of the slice adds its count scaled to the whole
+// slice, per slice, since scaling a sum is not the sum of scaled slices; one
+// that was enabled but never ran adds its enabled time as unmeasured.
+static __always_inline void pmu_accumulate(struct pmu_acc *acc, u32 mask,
+                                           const struct pmu_delta d[PMU_NR_EVENTS])
+{
+    for (int i = 0; i < PMU_NR_EVENTS; i++) {
+        if (!(mask & (1U << i)))
+            continue;
+        acc->raw[i] += d[i].dc;
+        acc->enabled[i] += d[i].de;
+        acc->running[i] += d[i].dr;
+        if (d[i].dr)
+            acc->estimate[i] += pmu_mul_div(d[i].dc, d[i].de, d[i].dr);
+        else
+            acc->unmeasured[i] += d[i].de;
+    }
 }
 
 #endif

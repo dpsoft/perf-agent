@@ -17,11 +17,11 @@ func TestStructAlignment(t *testing.T) {
 	t.Run("PidStat size", func(t *testing.T) {
 		// Updated struct with runq_latency_ns and task state fields:
 		// u32 tgid (4) + u32 _pad0 (4) + u64 delta_ns (8) + u64 runq_latency_ns (8) +
-		// u64 cycles (8) + u64 instructions (8) + u64 cache_misses (8) + u64 timestamp (8) +
-		// u8 prev_state (1) + u8 preempt (1) + u8[6] _pad1 (6) = 64 bytes
+		// u64 timestamp (8) + u8 prev_state (1) + u8 preempt (1) + u8[6] _pad1 (6)
+		// = 40 bytes. Counter values no longer travel in the ring.
 		size := int(unsafe.Sizeof(PidStat{}))
 		t.Logf("PidStat size: %d bytes", size)
-		assert.Equal(t, 64, size, "PidStat should be 64 bytes with padding")
+		assert.Equal(t, 40, size, "PidStat should be 40 bytes with padding")
 	})
 
 	t.Run("CpuStat size", func(t *testing.T) {
@@ -36,23 +36,23 @@ func TestStructAlignment(t *testing.T) {
 		tgidOffset := unsafe.Offsetof(ps.TGID)
 		deltaNsOffset := unsafe.Offsetof(ps.DeltaNs)
 		runqLatencyOffset := unsafe.Offsetof(ps.RunqLatencyNs)
-		cyclesOffset := unsafe.Offsetof(ps.Cycles)
+		timestampOffset := unsafe.Offsetof(ps.Timestamp)
 		prevStateOffset := unsafe.Offsetof(ps.PrevState)
 		preemptOffset := unsafe.Offsetof(ps.Preempt)
 
 		t.Logf("TGID offset: %d", tgidOffset)
 		t.Logf("DeltaNs offset: %d", deltaNsOffset)
 		t.Logf("RunqLatencyNs offset: %d", runqLatencyOffset)
-		t.Logf("Cycles offset: %d", cyclesOffset)
+		t.Logf("Timestamp offset: %d", timestampOffset)
 		t.Logf("PrevState offset: %d", prevStateOffset)
 		t.Logf("Preempt offset: %d", preemptOffset)
 
 		assert.Equal(t, uintptr(0), tgidOffset)
 		assert.Equal(t, uintptr(8), deltaNsOffset, "DeltaNs should be at offset 8")
 		assert.Equal(t, uintptr(16), runqLatencyOffset, "RunqLatencyNs should be at offset 16")
-		assert.Equal(t, uintptr(24), cyclesOffset, "Cycles should be at offset 24")
-		assert.Equal(t, uintptr(56), prevStateOffset, "PrevState should be at offset 56")
-		assert.Equal(t, uintptr(57), preemptOffset, "Preempt should be at offset 57")
+		assert.Equal(t, uintptr(24), timestampOffset, "Timestamp should be at offset 24")
+		assert.Equal(t, uintptr(32), prevStateOffset, "PrevState should be at offset 32")
+		assert.Equal(t, uintptr(33), preemptOffset, "Preempt should be at offset 33")
 	})
 }
 
@@ -234,9 +234,6 @@ func TestPidStatParsing(t *testing.T) {
 		TGID:          12345,
 		DeltaNs:       5000000, // 5ms on-CPU
 		RunqLatencyNs: 100000,  // 100µs runqueue latency
-		Cycles:        10000000,
-		Instructions:  20000000,
-		CacheMisses:   500,
 		Timestamp:     1000000000000,
 		PrevState:     StateInterruptible,
 		Preempt:       0,
@@ -310,13 +307,13 @@ func TestMetricsAccumulation(t *testing.T) {
 
 // A switch-out with no earlier switch on its CPU to measure from arrives with
 // DeltaNs 0. It still counts as a switch, with its state, runqueue latency
-// and counters, but adds no on-CPU sample: a 0 there is "unmeasured", not a
+// but adds no on-CPU sample: a 0 there is "unmeasured", not a
 // zero-length run. Recording it would put time since boot into the on-CPU
 // histogram, which rejects such values with a logged error.
 func TestAnUnmeasuredSwitchAddsNoOnCPUSample(t *testing.T) {
 	c := &CPUUsageCollector{metrics: make(map[uint32]*PidMetrics)}
 
-	c.recordPidStat(&PidStat{TGID: 7, DeltaNs: 0, RunqLatencyNs: 500, Cycles: 10, PrevState: StateRunning})
+	c.recordPidStat(&PidStat{TGID: 7, DeltaNs: 0, RunqLatencyNs: 500, PrevState: StateRunning})
 	c.recordPidStat(&PidStat{TGID: 7, DeltaNs: 2_000_000, PrevState: StateInterruptible})
 
 	m := c.GetMetrics(7)
@@ -325,7 +322,6 @@ func TestAnUnmeasuredSwitchAddsNoOnCPUSample(t *testing.T) {
 	assert.InDelta(t, 2_000_000, m.OnCPUHist.Max(), 2_000_000*0.001)
 	assert.Equal(t, uint64(2), m.SampleCount, "both switches count")
 	assert.Equal(t, int64(1), m.RunqLatencyHist.TotalCount())
-	assert.Equal(t, uint64(10), m.TotalCycles)
 	assert.Equal(t, uint64(1), m.PreemptedCount)
 	assert.Equal(t, uint64(1), m.VoluntaryCount)
 }

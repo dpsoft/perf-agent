@@ -1,6 +1,7 @@
 package cpu
 
 import (
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -52,5 +53,71 @@ func TestStopConsumesEverySubmittedRecord(t *testing.T) {
 	}
 	if consumed != submitted {
 		t.Errorf("consumed %d of %d submitted records", consumed, submitted)
+	}
+}
+
+// spin keeps this process on CPU for d, switching out often enough that
+// sched_switch fires for it many times.
+func spin(d time.Duration) {
+	end := time.Now().Add(d)
+	for time.Now().Before(end) {
+		for range 1 << 16 {
+		}
+		runtime.Gosched()
+	}
+}
+
+// pmuAccFor sums one process's per-CPU totals in pmu_acc_map.
+func pmuAccFor(t *testing.T, m *PMUMonitor, tgid uint32) pmuAcc {
+	t.Helper()
+	var per []pmuAcc
+	if err := m.objs.PmuAccMap.Lookup(tgid, &per); err != nil {
+		t.Fatalf("read pmu_acc_map[%d]: %v", tgid, err)
+	}
+	var sum pmuAcc
+	for _, a := range per {
+		for i := range 4 {
+			sum.Raw[i] += a.Raw[i]
+			sum.Estimate[i] += a.Estimate[i]
+			sum.Enabled[i] += a.Enabled[i]
+			sum.Running[i] += a.Running[i]
+			sum.Unmeasured[i] += a.Unmeasured[i]
+		}
+	}
+	return sum
+}
+
+// A targeted process's counts accumulate in pmu_acc_map, outside the ring
+// buffer, with the time each counter was enabled and running.
+func TestTrackedProcessAccumulatesCounts(t *testing.T) {
+	requirePMUCaps(t)
+	cpus := make([]uint, runtime.NumCPU())
+	for i := range cpus {
+		cpus[i] = uint(i)
+	}
+	pid := os.Getpid()
+	m, err := NewPMUMonitor(pid, false, cpus, nil)
+	if err != nil {
+		t.Fatalf("pmu: %v", err)
+	}
+	defer m.Close()
+	if m.hwPerf == nil {
+		t.Skip("no hardware counters on this machine")
+	}
+
+	spin(300 * time.Millisecond)
+	if err := m.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	acc := pmuAccFor(t, m, uint32(pid))
+	if acc.Raw[0] == 0 || acc.Raw[1] == 0 {
+		t.Errorf("no cycles or instructions counted: %+v", acc)
+	}
+	if acc.Running[0] == 0 || acc.Enabled[0] < acc.Running[0] {
+		t.Errorf("cycles enabled %d, running %d", acc.Enabled[0], acc.Running[0])
+	}
+	if acc.Estimate[0] < acc.Raw[0] {
+		t.Errorf("cycles estimate %d below raw %d", acc.Estimate[0], acc.Raw[0])
 	}
 }

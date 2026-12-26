@@ -18,6 +18,12 @@ struct pmu_result {
     u32 _pad;
 };
 
+struct acc_step {
+    u32 mask;
+    u32 _pad;
+    struct pmu_delta d[PMU_NR_EVENTS];
+};
+
 struct mul_div_step {
     u64 a, b, c;
 };
@@ -62,6 +68,27 @@ int pmu_advance_step(struct pmu_step *ctx)
     res->measured = pmu_advance(st, ctx->mask, err, cur, out);
     for (int i = 0; i < PMU_NR_EVENTS; i++)
         res->out[i] = out[i];
+    return 0;
+}
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, struct pmu_acc);
+    __uint(max_entries, 1);
+} test_acc SEC(".maps");
+
+SEC("syscall")
+int pmu_accumulate_step(struct acc_step *ctx)
+{
+    u32 key = 0;
+    struct pmu_acc *acc = bpf_map_lookup_elem(&test_acc, &key);
+    if (!acc)
+        return 1;
+    struct pmu_delta d[PMU_NR_EVENTS];
+    for (int i = 0; i < PMU_NR_EVENTS; i++)
+        d[i] = ctx->d[i];
+    pmu_accumulate(acc, ctx->mask, d);
     return 0;
 }
 

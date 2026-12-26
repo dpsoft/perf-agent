@@ -26,6 +26,15 @@ type cpuFollowedVal struct {
 	ExecRev     uint32
 }
 
+type cpuPmuAcc struct {
+	_          structs.HostLayout
+	Raw        [4]uint64
+	Estimate   [4]uint64
+	Enabled    [4]uint64
+	Running    [4]uint64
+	Unmeasured [4]uint64
+}
+
 type cpuPmuCpuState struct {
 	_    structs.HostLayout
 	Prev [4]struct {
@@ -38,10 +47,19 @@ type cpuPmuCpuState struct {
 	Pad   uint32
 }
 
+type cpuPmuStats struct {
+	_              structs.HostLayout
+	ReadErrors     uint64
+	Gaps           uint64
+	GapEnabledNs   uint64
+	InsertFailures uint64
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	cpuMapBranchMissesReader    = "branch_misses_reader"
 	cpuMapCacheMissesReader     = "cache_misses_reader"
 	cpuMapCpuCyclesReader       = "cpu_cycles_reader"
 	cpuMapCpuInstructionsReader = "cpu_instructions_reader"
@@ -50,8 +68,10 @@ const (
 	cpuMapLastSeen              = "last_seen"
 	cpuMapPidFilter             = "pid_filter"
 	cpuMapPidRunqLatency        = "pid_runq_latency"
+	cpuMapPmuAccMap             = "pmu_acc_map"
 	cpuMapPmuFrozen             = "pmu_frozen"
 	cpuMapPmuState              = "pmu_state"
+	cpuMapPmuStatsMap           = "pmu_stats_map"
 	cpuMapRb                    = "rb"
 	cpuMapRbSubmitted           = "rb_submitted"
 	cpuMapWakeupTs              = "wakeup_ts"
@@ -113,6 +133,7 @@ type cpuProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type cpuMapSpecs struct {
+	BranchMissesReader    *ebpf.MapSpec `ebpf:"branch_misses_reader"`
 	CacheMissesReader     *ebpf.MapSpec `ebpf:"cache_misses_reader"`
 	CpuCyclesReader       *ebpf.MapSpec `ebpf:"cpu_cycles_reader"`
 	CpuInstructionsReader *ebpf.MapSpec `ebpf:"cpu_instructions_reader"`
@@ -121,8 +142,10 @@ type cpuMapSpecs struct {
 	LastSeen              *ebpf.MapSpec `ebpf:"last_seen"`
 	PidFilter             *ebpf.MapSpec `ebpf:"pid_filter"`
 	PidRunqLatency        *ebpf.MapSpec `ebpf:"pid_runq_latency"`
+	PmuAccMap             *ebpf.MapSpec `ebpf:"pmu_acc_map"`
 	PmuFrozen             *ebpf.MapSpec `ebpf:"pmu_frozen"`
 	PmuState              *ebpf.MapSpec `ebpf:"pmu_state"`
+	PmuStatsMap           *ebpf.MapSpec `ebpf:"pmu_stats_map"`
 	Rb                    *ebpf.MapSpec `ebpf:"rb"`
 	RbSubmitted           *ebpf.MapSpec `ebpf:"rb_submitted"`
 	WakeupTs              *ebpf.MapSpec `ebpf:"wakeup_ts"`
@@ -156,6 +179,7 @@ func (o *cpuObjects) Close() error {
 //
 // It can be passed to loadCpuObjects or ebpf.CollectionSpec.LoadAndAssign.
 type cpuMaps struct {
+	BranchMissesReader    *ebpf.Map `ebpf:"branch_misses_reader"`
 	CacheMissesReader     *ebpf.Map `ebpf:"cache_misses_reader"`
 	CpuCyclesReader       *ebpf.Map `ebpf:"cpu_cycles_reader"`
 	CpuInstructionsReader *ebpf.Map `ebpf:"cpu_instructions_reader"`
@@ -164,8 +188,10 @@ type cpuMaps struct {
 	LastSeen              *ebpf.Map `ebpf:"last_seen"`
 	PidFilter             *ebpf.Map `ebpf:"pid_filter"`
 	PidRunqLatency        *ebpf.Map `ebpf:"pid_runq_latency"`
+	PmuAccMap             *ebpf.Map `ebpf:"pmu_acc_map"`
 	PmuFrozen             *ebpf.Map `ebpf:"pmu_frozen"`
 	PmuState              *ebpf.Map `ebpf:"pmu_state"`
+	PmuStatsMap           *ebpf.Map `ebpf:"pmu_stats_map"`
 	Rb                    *ebpf.Map `ebpf:"rb"`
 	RbSubmitted           *ebpf.Map `ebpf:"rb_submitted"`
 	WakeupTs              *ebpf.Map `ebpf:"wakeup_ts"`
@@ -173,6 +199,7 @@ type cpuMaps struct {
 
 func (m *cpuMaps) Close() error {
 	return _CpuClose(
+		m.BranchMissesReader,
 		m.CacheMissesReader,
 		m.CpuCyclesReader,
 		m.CpuInstructionsReader,
@@ -181,8 +208,10 @@ func (m *cpuMaps) Close() error {
 		m.LastSeen,
 		m.PidFilter,
 		m.PidRunqLatency,
+		m.PmuAccMap,
 		m.PmuFrozen,
 		m.PmuState,
+		m.PmuStatsMap,
 		m.Rb,
 		m.RbSubmitted,
 		m.WakeupTs,

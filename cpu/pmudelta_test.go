@@ -211,3 +211,51 @@ func TestPMUMulDiv(t *testing.T) {
 		}
 	})
 }
+
+type accStep struct {
+	Mask uint32
+	_    uint32
+	D    [4]pmuDelta
+}
+
+// pmuAcc mirrors struct pmu_acc.
+type pmuAcc struct {
+	Raw, Estimate, Enabled, Running, Unmeasured [4]uint64
+}
+
+// TestPMUAccumulate checks how one measured slice adds to a process's
+// totals: raw counts always; an estimate scaled by enabled/running when the
+// counter ran; enabled time with no running time as unmeasured.
+func TestPMUAccumulate(t *testing.T) {
+	requirePMUCaps(t)
+	objs := openPmudelta(t)
+
+	steps := []accStep{
+		// cycles ran the whole slice: the estimate is the count.
+		{Mask: allEvents, D: [4]pmuDelta{d(500, 10), d(0, 10), {100, 10, 5}, {9, 7, 0}}},
+		// cycles again, multiplexed: 30 counted in a third of the time.
+		{Mask: allEvents, D: [4]pmuDelta{{30, 9, 3}, d(0, 10), {}, {}}},
+		// branch misses absent from the group: nothing accrues for it.
+		{Mask: 0b0111, D: [4]pmuDelta{{}, {}, {}, {50, 5, 5}}},
+	}
+	for i, s := range steps {
+		ret, err := objs.PmuAccumulateStep.Run(&ebpf.RunOptions{Context: s})
+		if err != nil || ret != 0 {
+			t.Fatalf("step %d: run ret=%d err=%v", i, ret, err)
+		}
+	}
+	var got pmuAcc
+	if err := objs.TestAcc.Lookup(uint32(0), &got); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	want := pmuAcc{
+		Raw:        [4]uint64{530, 0, 100, 9},
+		Estimate:   [4]uint64{590, 0, 200, 0}, // a valid zero count stays 0
+		Enabled:    [4]uint64{19, 20, 10, 7},
+		Running:    [4]uint64{13, 20, 5, 0},
+		Unmeasured: [4]uint64{0, 0, 0, 7},
+	}
+	if got != want {
+		t.Errorf("accumulated\n got %+v\nwant %+v", got, want)
+	}
+}

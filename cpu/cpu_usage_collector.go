@@ -47,9 +47,6 @@ type PidStat struct {
 	_pad0         uint32 // Alignment padding
 	DeltaNs       uint64 // On-CPU time
 	RunqLatencyNs uint64 // Runqueue wait time (wakeup to switch)
-	Cycles        uint64
-	Instructions  uint64
-	CacheMisses   uint64
 	Timestamp     uint64
 	PrevState     uint8 // Why switched out: 0=running, 1=sleep, 2=io
 	Preempt       uint8 // Was preempted?
@@ -180,10 +177,6 @@ func (c *CPUUsageCollector) recordPidStat(ps *PidStat) {
 		}
 	}
 
-	// Accumulate hardware counter values
-	m.TotalCycles += ps.Cycles
-	m.TotalInstructions += ps.Instructions
-	m.TotalCacheMisses += ps.CacheMisses
 	m.SampleCount++
 
 	// Track task state when switched out

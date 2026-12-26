@@ -103,12 +103,12 @@ func TestStopReadsEveryRecordSubmittedBeforeTheFreeze(t *testing.T) {
 	c.Start()
 
 	for i := range 500 {
-		ring.push(PidStat{TGID: uint32(1 + i%3), DeltaNs: 1000, Cycles: 10})
+		ring.push(PidStat{TGID: uint32(1 + i%3), DeltaNs: 1000})
 	}
 	freeze := func() error {
 		ring.note("freeze")
 		for range 300 { // handlers that were past the freeze check
-			ring.push(PidStat{TGID: 9, DeltaNs: 1000, Cycles: 10})
+			ring.push(PidStat{TGID: 9, DeltaNs: 1000})
 		}
 		return nil
 	}
@@ -155,7 +155,7 @@ func TestSnapshotDuringCaptureIsRaceFree(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range 2000 {
-			ring.push(PidStat{TGID: uint32(1 + i%7), DeltaNs: 1000, RunqLatencyNs: 10, Cycles: 5})
+			ring.push(PidStat{TGID: uint32(1 + i%7), DeltaNs: 1000, RunqLatencyNs: 10})
 		}
 	})
 	for range 200 {

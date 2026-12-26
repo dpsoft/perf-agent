@@ -104,10 +104,11 @@ func (h *HardwarePerfEvents) AttachToMaps(
 	return nil
 }
 
-// EnableInBPF sets the hw_counters_enabled flag in the eBPF program
+// EnableInBPF writes the mask of the events opened, cycles, instructions
+// and cache misses, to hw_counters_enabled.
 func (h *HardwarePerfEvents) EnableInBPF(enabledMap *ebpf.Map) error {
 	key := uint32(0)
-	value := uint32(1)
+	value := uint32(0b0111)
 	return enabledMap.Update(key, value, ebpf.UpdateAny)
 }
 

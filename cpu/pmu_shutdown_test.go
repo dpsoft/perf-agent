@@ -120,4 +120,13 @@ func TestTrackedProcessAccumulatesCounts(t *testing.T) {
 	if acc.Estimate[0] < acc.Raw[0] {
 		t.Errorf("cycles estimate %d below raw %d", acc.Estimate[0], acc.Raw[0])
 	}
+	for e, a := range m.avail {
+		if a.Present && acc.Enabled[e] == 0 {
+			t.Errorf("%s is in the group but accrued no enabled time", a.Name)
+		}
+		if !a.Present && acc.Enabled[e] != 0 {
+			t.Errorf("%s is not in the group (%s) but accrued %d ns", a.Name, a.Reason, acc.Enabled[e])
+		}
+	}
+	t.Logf("avail %+v", m.avail)
 }

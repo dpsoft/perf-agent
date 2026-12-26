@@ -18,6 +18,7 @@ import (
 type PMUMonitor struct {
 	objs      *cpuObjects
 	hwPerf    *HardwarePerfEvents
+	avail     [pmuNrEvents]metrics.EventAvail // per event, whether it is counted
 	tp        link.Link
 	collector *CPUUsageCollector
 	stop      func() error // ends collection once; later calls return the first result
@@ -58,25 +59,32 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		cpuList[i] = int(id)
 	}
 
-	var hwPerf *HardwarePerfEvents
-	hwPerf, err = NewHardwarePerfEvents(cpuList)
-	if err != nil {
-		log.Printf("Hardware perf counters unavailable (running in VM?): %v", err)
+	hwPerf, avail := NewHardwarePerfEvents(cpuList)
+	if hwPerf == nil {
+		log.Printf("Hardware perf counters unavailable (running in VM?): %s", avail[0].Reason)
 	} else {
-		err = hwPerf.AttachToMaps(
+		readers := [pmuNrEvents]*ebpf.Map{
 			cpuObjs.CpuCyclesReader,
 			cpuObjs.CpuInstructionsReader,
 			cpuObjs.CacheMissesReader,
-		)
-		if err != nil {
+			cpuObjs.BranchMissesReader,
+		}
+		if err := hwPerf.AttachToMaps(readers); err != nil {
 			log.Printf("Failed to attach HW counters to maps: %v", err)
 			_ = hwPerf.Close()
 			hwPerf = nil
+			for i := range avail {
+				avail[i] = metrics.EventAvail{Name: avail[i].Name, Reason: err.Error()}
+			}
+		} else if err := hwPerf.EnableInBPF(cpuObjs.HwCountersEnabled); err != nil {
+			log.Printf("Failed to enable HW counters in eBPF: %v", err)
 		} else {
-			if err := hwPerf.EnableInBPF(cpuObjs.HwCountersEnabled); err != nil {
-				log.Printf("Failed to enable HW counters in eBPF: %v", err)
-			} else {
-				log.Println("Hardware perf counters enabled (cycles, instructions, cache misses)")
+			for _, a := range avail {
+				if a.Present {
+					log.Printf("Hardware counter %s enabled", a.Name)
+				} else {
+					log.Printf("Hardware counter %s not available: %s", a.Name, a.Reason)
+				}
 			}
 		}
 	}
@@ -119,6 +127,7 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 	monitor := &PMUMonitor{
 		objs:      cpuObjs,
 		hwPerf:    hwPerf,
+		avail:     avail,
 		tp:        tp,
 		collector: collector,
 	}

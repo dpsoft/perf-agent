@@ -206,28 +206,6 @@ func TestTaskStateConstants(t *testing.T) {
 	assert.Equal(t, uint8(2), uint8(StateUninterruptible))
 }
 
-func TestHardwareCounters(t *testing.T) {
-	m := &PidMetrics{
-		OnCPUHist:         hdrhistogram.New(0, 1000000000000000, 3),
-		RunqLatencyHist:   hdrhistogram.New(0, 1000000000000, 3),
-		TotalCycles:       100000000,
-		TotalInstructions: 200000000,
-		TotalCacheMisses:  50000,
-		SampleCount:       1000,
-	}
-
-	// Calculate IPC
-	ipc := float64(m.TotalInstructions) / float64(m.TotalCycles)
-	assert.InDelta(t, 2.0, ipc, 0.01)
-
-	// Calculate cache miss rate per 1K instructions
-	missRate := float64(m.TotalCacheMisses) / float64(m.TotalInstructions) * 1000
-	assert.InDelta(t, 0.25, missRate, 0.01)
-
-	t.Logf("IPC: %.3f", ipc)
-	t.Logf("Cache misses per 1K instructions: %.3f", missRate)
-}
-
 func TestPidStatParsing(t *testing.T) {
 	// Simulate parsing a raw PidStat from ring buffer
 	ps := PidStat{
@@ -262,14 +240,12 @@ func TestMetricsAccumulation(t *testing.T) {
 		deltaNs   uint64
 		runqLat   uint64
 		prevState uint8
-		cycles    uint64
-		instrs    uint64
 	}{
-		{1000000, 10000, StateRunning, 1000000, 2000000},
-		{2000000, 20000, StateInterruptible, 2000000, 4000000},
-		{3000000, 30000, StateUninterruptible, 3000000, 6000000},
-		{4000000, 15000, StateRunning, 4000000, 8000000},
-		{5000000, 25000, StateInterruptible, 5000000, 10000000},
+		{1000000, 10000, StateRunning},
+		{2000000, 20000, StateInterruptible},
+		{3000000, 30000, StateUninterruptible},
+		{4000000, 15000, StateRunning},
+		{5000000, 25000, StateInterruptible},
 	}
 
 	for _, e := range events {
@@ -277,8 +253,6 @@ func TestMetricsAccumulation(t *testing.T) {
 		if e.runqLat > 0 {
 			_ = m.RunqLatencyHist.RecordValue(int64(e.runqLat))
 		}
-		m.TotalCycles += e.cycles
-		m.TotalInstructions += e.instrs
 		m.SampleCount++
 
 		switch e.prevState {
@@ -295,8 +269,6 @@ func TestMetricsAccumulation(t *testing.T) {
 	assert.Equal(t, uint64(2), m.PreemptedCount)
 	assert.Equal(t, uint64(2), m.VoluntaryCount)
 	assert.Equal(t, uint64(1), m.IOWaitCount)
-	assert.Equal(t, uint64(15000000), m.TotalCycles)
-	assert.Equal(t, uint64(30000000), m.TotalInstructions)
 	assert.Equal(t, int64(5), m.OnCPUHist.TotalCount())
 	assert.Equal(t, int64(5), m.RunqLatencyHist.TotalCount())
 

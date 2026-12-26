@@ -173,13 +173,7 @@ func (m *PMUMonitor) Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error) {
 	for it.Next(&tgid, &per) {
 		var sum cpuPmuAcc
 		for _, a := range per {
-			for e := range pmuNrEvents {
-				sum.Raw[e] += a.Raw[e]
-				sum.Estimate[e] += a.Estimate[e]
-				sum.Enabled[e] += a.Enabled[e]
-				sum.Running[e] += a.Running[e]
-				sum.Unmeasured[e] += a.Unmeasured[e]
-			}
+			sum.add(a)
 		}
 		totals[tgid] = sum
 	}

@@ -113,7 +113,9 @@ func (e *ConsoleExporter) printSinglePIDMetrics(m *ProcessMetrics) {
 	}
 
 	// Hardware counters
-	if m.HardwareCounters.Available {
+	if m.PMU != nil {
+		WriteHardwareCounters(w, m.PMU, false)
+	} else if m.HardwareCounters.Available {
 		_, _ = fmt.Fprintf(w, "\nHardware Counters:\n")
 		_, _ = fmt.Fprintf(w, "  Total Cycles:       %d\n", m.HardwareCounters.Cycles)
 		_, _ = fmt.Fprintf(w, "  Total Instructions: %d\n", m.HardwareCounters.Instructions)
@@ -182,6 +184,10 @@ func (e *ConsoleExporter) printAggregateMetrics(snapshot *MetricsSnapshot) {
 			float64(ctxSwitches.IOWaitCount)/float64(totalSwitches)*100, ctxSwitches.IOWaitCount)
 	}
 
+	if snapshot.Admitted != nil {
+		WriteHardwareCounters(w, snapshot.Admitted, true)
+		return
+	}
 	_, _ = fmt.Fprintf(w, "\nHardware Counters:\n")
 	_, _ = fmt.Fprintf(w, "  Total Cycles:           %d\n", hwCounters.Cycles)
 	_, _ = fmt.Fprintf(w, "  Total Instructions:     %d\n", hwCounters.Instructions)

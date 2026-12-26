@@ -2,7 +2,10 @@ package cpu
 
 import (
 	"errors"
+	"io"
+	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/dpsoft/perf-agent/metrics"
@@ -147,5 +150,47 @@ func TestProcessWithNoMeasuredSliceIsUnavailable(t *testing.T) {
 	}
 	if c.GetSnapshot(false).Processes[7].HardwareCounters.Available {
 		t.Error("legacy hardware counters available with nothing measured")
+	}
+}
+
+// captureStdout returns what f prints.
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	f()
+	os.Stdout = stdout
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	return string(out)
+}
+
+// Without exporters the collector prints the same hardware counter section
+// as the console exporter, for one process and for the admitted set.
+func TestCollectorPrintsTheCounterFigures(t *testing.T) {
+	src := &fakeTotals{totals: map[uint32]cpuPmuAcc{7: measuredAcc(100, 250, 3, 1)}}
+	c, ring := newTotalsCollector(src)
+	c.avail[3] = metrics.EventAvail{Name: "branch_misses", Reason: "operation not supported"}
+	c.Start()
+	ring.push(PidStat{TGID: 7, DeltaNs: 1000})
+	_ = c.Stop(func() error { return nil })
+
+	out := captureStdout(t, func() { c.PrintMetrics(false, false) })
+	for _, line := range []string{
+		"  Total Instructions: 250\n",
+		"  IPC (Instr/Cycle):  2.500\n",
+		"  Total Branch Misses: not available (operation not supported)\n",
+	} {
+		if !strings.Contains(out, line) {
+			t.Errorf("targeted output lacks %q:\n%s", line, out)
+		}
+	}
+	out = captureStdout(t, func() { c.PrintMetrics(true, false) })
+	if !strings.Contains(out, "  Scope: admitted processes\n") || !strings.Contains(out, "  Total Cycles:           100\n") {
+		t.Errorf("system-wide output:\n%s", out)
 	}
 }

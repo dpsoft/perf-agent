@@ -135,4 +135,3 @@ func TestOpenGroupsMembersJoinTheLeader(t *testing.T) {
 		t.Errorf("fds left open after Close: %v", f.open)
 	}
 }
-

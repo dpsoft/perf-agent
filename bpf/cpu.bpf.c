@@ -63,9 +63,12 @@ struct {
 } branch_misses_reader SEC(".maps");
 
 // Per-process counter totals, per CPU, keyed by TGID. Counts accumulate
-// here rather than through rb, so a full ring cannot lose them.
+// here rather than through rb, so a full ring cannot lose them. Not
+// preallocated: each entry holds a value per possible CPU, so a full map
+// would take max_entries times that at load, however few processes run.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, u32);
     __type(value, struct pmu_acc);
     __uint(max_entries, 16384);

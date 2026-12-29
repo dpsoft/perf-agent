@@ -14,10 +14,15 @@ const (
 	ModeCPU    Mode = "cpu"
 	ModeOffCPU Mode = "offcpu"
 	ModeGPU    Mode = "gpu"
+	// ModePMU writes hardware counters (PMUFile), not a profile.
+	ModePMU Mode = "pmu"
 )
 
 // canonicalModes is the order modes are emitted and reported in.
-var canonicalModes = []Mode{ModeCPU, ModeOffCPU, ModeGPU}
+var canonicalModes = []Mode{ModeCPU, ModeOffCPU, ModeGPU, ModePMU}
+
+// IsProfileMode reports whether m writes a pprof profile (OutputFile).
+func IsProfileMode(m Mode) bool { return m != ModePMU }
 
 // Settings are the capture parameters that shape the perf-agent argv.
 type Settings struct {
@@ -28,7 +33,8 @@ type Settings struct {
 	KernelStacks bool
 }
 
-// Canonical returns the settings with the modes ordered cpu, offcpu, gpu.
+// Canonical returns the settings with the modes ordered cpu, offcpu, gpu,
+// pmu.
 func (s Settings) Canonical() Settings {
 	s.Modes = slices.SortedFunc(slices.Values(s.Modes), func(a, b Mode) int {
 		return slices.Index(canonicalModes, a) - slices.Index(canonicalModes, b)
@@ -39,8 +45,12 @@ func (s Settings) Canonical() Settings {
 // ExeclogFile is the GPU execution log written next to the GPU profile.
 const ExeclogFile = "gpu.execlog"
 
-// OutputFile is the profile file name a mode writes inside the staging
-// directory.
+// PMUFile is the hardware counters document, perf-agent's --pmu-output
+// JSON, written by the pmu mode.
+const PMUFile = "pmu.json"
+
+// OutputFile is the profile file name a profile mode (IsProfileMode)
+// writes inside the staging directory.
 func OutputFile(m Mode) string { return string(m) + ".pb.gz" }
 
 // ExpectedFiles lists the files a successful capture of modes leaves in
@@ -48,10 +58,15 @@ func OutputFile(m Mode) string { return string(m) + ".pb.gz" }
 func ExpectedFiles(modes []Mode) []string {
 	var files []string
 	for _, m := range (Settings{Modes: modes}).Canonical().Modes {
-		files = append(files, OutputFile(m))
+		if IsProfileMode(m) {
+			files = append(files, OutputFile(m))
+		}
 	}
 	if slices.Contains(modes, ModeGPU) {
 		files = append(files, ExeclogFile)
+	}
+	if slices.Contains(modes, ModePMU) {
+		files = append(files, PMUFile)
 	}
 	return files
 }
@@ -79,6 +94,7 @@ var Flags = []Flag{
 	{"no-debuginfod", true}, {"profile", true}, {"profile-output", false},
 	{"offcpu", true}, {"offcpu-output", false},
 	{"gpu", true}, {"gpu-shim", false}, {"gpu-output", false}, {"gpu-executions-output", false},
+	{"pmu", true}, {"pmu-output", false},
 	{"kernel-stacks", true}, {"tag", false},
 }
 
@@ -121,6 +137,8 @@ func BuildArgv(a ArgvSpec) ([]string, error) {
 			argv = append(argv, "--gpu", "--gpu-shim", a.GPUShim,
 				"--gpu-output", out(OutputFile(m)),
 				"--gpu-executions-output", out(ExeclogFile))
+		case ModePMU:
+			argv = append(argv, "--pmu", "--pmu-output", out(PMUFile))
 		}
 	}
 	if s.KernelStacks {

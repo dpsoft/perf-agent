@@ -9,7 +9,7 @@ import (
 )
 
 var neverEmitted = []string{
-	"-a", "--all", "--pmu", "--per-pid", "--perf-data-output", "--flamegraph-output",
+	"-a", "--all", "--per-pid", "--perf-data-output", "--flamegraph-output",
 	"--metrics-listen", "--debuginfod", "--debuginfod-url", "--debuginfod-prefetch",
 	"--symbol-cache", "--gpu-telemetry", "--continuous", "--gpu-ring-bytes",
 	"--gpu-stack-memo", "--gpu-per-execution-samples",
@@ -20,8 +20,8 @@ func TestBuildArgvEveryCombination(t *testing.T) {
 	for _, f := range Flags {
 		known[f.Name] = f
 	}
-	all := []Mode{ModeCPU, ModeOffCPU, ModeGPU}
-	for mask := 1; mask < 8; mask++ {
+	all := []Mode{ModeCPU, ModeOffCPU, ModeGPU, ModePMU}
+	for mask := 1; mask < 16; mask++ {
 		var modes []Mode
 		for i, m := range all {
 			if mask&(1<<i) != 0 {
@@ -65,7 +65,7 @@ func TestBuildArgvEveryCombination(t *testing.T) {
 				for _, c := range []struct {
 					m    Mode
 					flag string
-				}{{ModeCPU, "--profile"}, {ModeOffCPU, "--offcpu"}, {ModeGPU, "--gpu"}} {
+				}{{ModeCPU, "--profile"}, {ModeOffCPU, "--offcpu"}, {ModeGPU, "--gpu"}, {ModePMU, "--pmu"}} {
 					if got, want := slices.Contains(argv, c.flag), slices.Contains(modes, c.m); got != want {
 						t.Fatalf("%v: %s present=%v want %v", argv, c.flag, got, want)
 					}
@@ -78,6 +78,9 @@ func TestBuildArgvEveryCombination(t *testing.T) {
 					}
 				} else if slices.Contains(argv, "--gpu-shim") {
 					t.Fatalf("%v: gpu-shim without gpu", argv)
+				}
+				if i := slices.Index(argv, "--pmu-output"); slices.Contains(modes, ModePMU) != (i >= 0) || i >= 0 && argv[i+1] != "/s/pmu.json" {
+					t.Fatalf("%v: pmu output", argv)
 				}
 				if slices.Contains(argv, "--kernel-stacks") != ks {
 					t.Fatalf("%v: kernel-stacks", argv)
@@ -106,8 +109,8 @@ func TestBuildArgvExact(t *testing.T) {
 }
 
 func TestCanonicalOrdersModes(t *testing.T) {
-	got := Settings{Modes: []Mode{ModeGPU, ModeCPU}}.Canonical().Modes
-	if want := []Mode{ModeCPU, ModeGPU}; !slices.Equal(got, want) {
+	got := Settings{Modes: []Mode{ModePMU, ModeGPU, ModeCPU}}.Canonical().Modes
+	if want := []Mode{ModeCPU, ModeGPU, ModePMU}; !slices.Equal(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
@@ -116,6 +119,25 @@ func TestExpectedFiles(t *testing.T) {
 	got := ExpectedFiles([]Mode{ModeGPU, ModeCPU})
 	if want := []string{"cpu.pb.gz", "gpu.pb.gz", ExeclogFile}; !slices.Equal(got, want) {
 		t.Fatalf("got %v want %v", got, want)
+	}
+	got = ExpectedFiles([]Mode{ModePMU, ModeGPU, ModeCPU})
+	if want := []string{"cpu.pb.gz", "gpu.pb.gz", ExeclogFile, PMUFile}; !slices.Equal(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	got = ExpectedFiles([]Mode{ModePMU})
+	if want := []string{PMUFile}; !slices.Equal(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestOnlyPMUIsNotAProfileMode(t *testing.T) {
+	for _, m := range []Mode{ModeCPU, ModeOffCPU, ModeGPU} {
+		if !IsProfileMode(m) {
+			t.Errorf("%s is a profile mode", m)
+		}
+	}
+	if IsProfileMode(ModePMU) {
+		t.Error("pmu writes counters, not a profile")
 	}
 }
 
@@ -132,6 +154,9 @@ func TestBuildArgvExactOffCPUAndGPU(t *testing.T) {
 		{"gpu", []Mode{ModeGPU}, true, []string{"/b/pa", "--pid", "5", "--duration", "5s", "--sample-rate", "49", "--unwind", "fp",
 			"--no-debuginfod", "--gpu", "--gpu-shim", "/shim.so", "--gpu-output", "/s/gpu.pb.gz",
 			"--gpu-executions-output", "/s/gpu.execlog", "--kernel-stacks", "--tag", "perf_agent_mcp_capture=c/1"}},
+		{"cpu+pmu", []Mode{ModePMU, ModeCPU}, false, []string{"/b/pa", "--pid", "5", "--duration", "5s", "--sample-rate", "49", "--unwind", "fp",
+			"--no-debuginfod", "--profile", "--profile-output", "/s/cpu.pb.gz", "--pmu", "--pmu-output", "/s/pmu.json",
+			"--tag", "perf_agent_mcp_capture=c/1"}},
 	}
 	for _, c := range cases {
 		a := base

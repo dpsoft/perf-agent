@@ -965,7 +965,7 @@ func TestToolsListOrder(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	want := []string{"open", "top", "path", "facts", "gpu_kernels_for", "sandwich", "diff", "source", "render_flamegraph",
-		"capture", "capture_wait", "capture_cancel", "capture_list",
+		"capture", "capture_wait", "capture_cancel", "capture_list", "counters",
 		"page_open", "page_explain", "page_show", "page_diff"}
 	if !slices.Equal(names, want) {
 		t.Errorf("tools %v", names)

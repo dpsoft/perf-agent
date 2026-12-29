@@ -19,7 +19,7 @@ import (
 
 // captureToolNames are the capture tools, in the order tools/list shows
 // them.
-var captureToolNames = []string{"capture", "capture_wait", "capture_cancel", "capture_list"}
+var captureToolNames = []string{"capture", "capture_wait", "capture_cancel", "capture_list", "counters"}
 
 // The capture tools' fixed values (§4.0, §9.1): capture_wait's timeout,
 // how often it reports progress, how long capture_list waits for the
@@ -40,11 +40,11 @@ const (
 	statusLoading = "loading"
 )
 
-// captureTools are the four capture tools. They run without the engine:
-// capture only admits a job, capture_wait and capture_list read the
-// registry and the disk, and capture_cancel is a control message.
+// captureTools are the capture tools. They run without the engine:
+// capture only admits a job, capture_wait, capture_list and counters read
+// the registry and the disk, and capture_cancel is a control message.
 func (s *Server) captureTools() []mcpstdio.Tool {
-	return []mcpstdio.Tool{s.captureTool(), s.captureWaitTool(), s.captureCancelTool(), s.captureListTool()}
+	return []mcpstdio.Tool{s.captureTool(), s.captureWaitTool(), s.captureCancelTool(), s.captureListTool(), s.countersTool()}
 }
 
 // captureDescription is d, after the reason capture is off when it is.

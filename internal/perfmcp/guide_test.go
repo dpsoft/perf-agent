@@ -19,8 +19,8 @@ func TestGuideIsShortAndStatesTheRules(t *testing.T) {
 	if strings.Contains(guideText, "page_") || strings.Contains(guideText, "--live") {
 		t.Error("the stdio guide mentions the live page, which this server does not expose")
 	}
-	if len(guideText) > 12288 {
-		t.Errorf("guide is %d bytes, want at most 12288", len(guideText))
+	if len(guideText) > 13312 {
+		t.Errorf("guide is %d bytes, want at most 13312", len(guideText))
 	}
 	for _, want := range []string{
 		"not a share of GPU time",
@@ -110,7 +110,7 @@ func TestGuideListsExactlyTheClaimableMetrics(t *testing.T) {
 	var listed []string
 	for _, m := range regexp.MustCompile("`([a-z_]+)`").FindAllStringSubmatch(section, -1) {
 		// Words like `module` and `quality` are not metrics.
-		if strings.Contains(m[1], "_") || slices.Contains([]string{"cumulative", "self"}, m[1]) {
+		if strings.Contains(m[1], "_") || slices.Contains([]string{"cumulative", "self", "cycles", "instructions", "ipc"}, m[1]) {
 			listed = append(listed, m[1])
 		}
 	}

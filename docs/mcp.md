@@ -43,6 +43,7 @@ Any other MCP client: run the same command line as a stdio server.
 | `capture_wait` | Wait up to 45 s for a capture and get its result. |
 | `capture_cancel` | Cancel a capture. |
 | `capture_list` | The captures on disk, grouped in series. |
+| `counters` | The hardware counters of a capture taken with `pmu`: IPC, cycles, instructions, cache and branch misses per process. |
 
 The server also serves a guide for the agent, as the `perf-agent-guide` prompt and the `perf-agent://guide` resource. The guide covers call order, argument formats and the claim rules.
 
@@ -83,7 +84,7 @@ The main `capture` arguments:
 | Argument | Default | Notes |
 |---|---|---|
 | `pid` or `command` | — | Exactly one. `command` is an argv, run without a shell. |
-| `modes` | `["cpu"]` | Any of `cpu`, `offcpu`, `gpu`. |
+| `modes` | `["cpu"]` | Any of `cpu`, `offcpu`, `gpu`, `pmu`. `pmu` records hardware counters, read with `counters`. |
 | `duration` | `10s` | Up to `Capture.MaxDuration` (30 s). |
 | `sample_rate` | 99 | Hz. |
 | `series`, `label` | `adhoc`, `run` | Name the loop and the capture in it, such as `parse` and `base`. |
@@ -99,6 +100,26 @@ A failure is one JSON object with a `code`, whether it is `retryable` and when, 
 ```
 
 Every code is listed in the [reference](mcp-reference.md#failure-codes).
+
+### Hardware counters
+
+CPU samples say where the time goes; the hardware counters say why. Low IPC (instructions per cycle) with many cache misses per thousand instructions points at memory locality; high IPC means the fix is fewer instructions. Add `pmu` to `modes`, usually with `cpu`, and call `counters` on the finished capture:
+
+```json
+{"capture": "parse/002", "scope": "process", "window_ns": 1000000000,
+ "processes": [{"pid": 4242, "comm": "parse", "status": "ok",
+   "events": {"cycles": {"status": "ok", "raw": 1433439984, "estimate": 1433439984, "coverage": 1, ...}, ...},
+   "ratios": {"ipc": {"status": "ok", "value": 2.31}, ...}}]}
+```
+
+What each figure means, and its limits:
+
+- `raw` is what the counter counted; `estimate` scales it for the time the CPU multiplexed it out; `coverage` is the share of the enabled time it was counted. The ratios come from the raw counts, which were all counted together.
+- `unavailable`, with a `reason`, when the host cannot count the event: virtual machines and containers often expose no PMU. Never a 0.
+- `incomplete` when slices were missed (a failed read, a gap, a full map, or an event that never ran in some slices); `loss` counts them. An agent cannot quote an incomplete figure.
+- Counts are charged when a task switches out, so a slice still running when counting stopped is in no count, and a task that never switches out counts nothing (`excludes` says so).
+
+The agent quotes a figure as a claim with `"scope": "process"` and `"process"` set to the PID, checked like any other: a made-up IPC is rejected. The claim is checked against the capture whose recorded profile is the one the agent opened, matched by the file's bytes.
 
 ### Where captures go
 

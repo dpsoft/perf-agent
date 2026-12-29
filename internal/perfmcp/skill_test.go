@@ -27,6 +27,9 @@ var skillArgs = []string{
 	"error", "code", "retryable", "retry_after", "recompute", "handles", "reopen",
 	"comparability", "status", "done", "interrupted", "derived", "capture_id",
 	"sample_rate", "start_time", "perf_agent_exit",
+	// The counters: the mode, the tool's argument and statuses, and the
+	// process scope.
+	"modes", "pmu", "capture", "incomplete", "process",
 }
 
 // captureCodes are the capture failure codes, which the skill may cite.

@@ -2,6 +2,8 @@ package pmfixture
 
 import (
 	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/pprof/profile"
@@ -80,5 +82,25 @@ func TestBuildKeepsFramesThatDifferOnlyAcrossSeparators(t *testing.T) {
 				t.Errorf("sample %d line %d = %+v, want %+v", i, j, got[j], want[j])
 			}
 		}
+	}
+}
+
+func TestPMUFixturesSayWhatTheyMeasured(t *testing.T) {
+	var basic struct {
+		Processes []struct {
+			Status string `json:"status"`
+			Ratios map[string]struct {
+				Value float64 `json:"value"`
+			} `json:"ratios"`
+		} `json:"processes"`
+	}
+	if err := json.Unmarshal(PMUBasic(t), &basic); err != nil {
+		t.Fatal(err)
+	}
+	if len(basic.Processes) != 1 || basic.Processes[0].Status != "ok" || basic.Processes[0].Ratios["ipc"].Value != 2.5 {
+		t.Errorf("PMUBasic = %+v", basic)
+	}
+	if s := string(PMUUnavailable(t)); !strings.Contains(s, `"status": "unavailable"`) || !strings.Contains(s, "no such device") || strings.Contains(s, `"raw"`) {
+		t.Errorf("PMUUnavailable = %s", s)
 	}
 }

@@ -249,3 +249,52 @@ func TestEachFakeIsItsOwnFile(t *testing.T) {
 		t.Errorf("the fake is not executable: %v", fi1.Mode())
 	}
 }
+
+func pmuArgv(t *testing.T, fake, staging string, modes ...capture.Mode) []string {
+	t.Helper()
+	argv, err := capture.BuildArgv(capture.ArgvSpec{
+		Binary: fake, PID: 1, Staging: staging, CaptureID: "c1",
+		Settings: capture.Settings{Modes: modes, Duration: 100 * time.Millisecond, SampleRate: 99, Unwind: "fp"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return argv
+}
+
+// The pmu mode writes the counters document; alone it is a valid capture,
+// as --pmu alone is for perf-agent.
+func TestFakeWritesCounters(t *testing.T) {
+	for _, modes := range [][]capture.Mode{{capture.ModeCPU, capture.ModePMU}, {capture.ModePMU}} {
+		fake := capturetest.FakePerfAgent(t, capturetest.FakeOptions{Mode: capturetest.FakeNormal})
+		staging := t.TempDir()
+		_, err := fakeCmd(pmuArgv(t, fake, staging, modes...)).Output()
+		if got := exitCode(t, err); got != 0 {
+			t.Fatalf("%v: exit %d", modes, got)
+		}
+		got, err := os.ReadFile(filepath.Join(staging, capture.PMUFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, pmfixture.PMUBasic(t)) {
+			t.Fatalf("%v: pmu.json is not PMUBasic():\n%s", modes, got)
+		}
+	}
+}
+
+// FakePMUUnavailable writes counters from a host with no PMU.
+func TestFakeWritesUnavailableCounters(t *testing.T) {
+	fake := capturetest.FakePerfAgent(t, capturetest.FakeOptions{Mode: capturetest.FakePMUUnavailable})
+	staging := t.TempDir()
+	_, err := fakeCmd(pmuArgv(t, fake, staging, capture.ModePMU)).Output()
+	if got := exitCode(t, err); got != 0 {
+		t.Fatalf("exit %d", got)
+	}
+	got, err := os.ReadFile(filepath.Join(staging, capture.PMUFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, pmfixture.PMUUnavailable(t)) {
+		t.Fatalf("pmu.json is not PMUUnavailable():\n%s", got)
+	}
+}

@@ -515,7 +515,7 @@ func TestRunServesOverStdio(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	want := []string{"open", "top", "path", "sandwich", "gpu_kernels_for", "facts", "diff", "source", "render_flamegraph",
-		"capture", "capture_wait", "capture_cancel", "capture_list"}
+		"capture", "capture_wait", "capture_cancel", "capture_list", "counters"}
 	slices.Sort(names)
 	slices.Sort(want)
 	if !slices.Equal(names, want) {
@@ -685,7 +685,7 @@ func TestRunRegistersTheProfileAndCaptureTools(t *testing.T) {
 		names = append(names, tl.Name)
 	}
 	want := []string{"open", "top", "path", "facts", "gpu_kernels_for", "sandwich", "diff", "source", "render_flamegraph",
-		"capture", "capture_wait", "capture_cancel", "capture_list"}
+		"capture", "capture_wait", "capture_cancel", "capture_list", "counters"}
 	if !slices.Equal(names, want) {
 		t.Errorf("tools/list has %v, want %v", names, want)
 	}

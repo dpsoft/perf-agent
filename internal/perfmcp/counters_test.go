@@ -200,3 +200,19 @@ func TestReadCountersReadsOnce(t *testing.T) {
 		t.Errorf("oversize: %v", err)
 	}
 }
+
+// Nothing may follow the document: not a second value, not a stray
+// closing delimiter. Trailing whitespace is fine.
+func TestDecodeCountersRefusesTrailingBytes(t *testing.T) {
+	base := pmfixture.PMUBasic(t)
+	for _, tail := range []string{"]", "}", "{}", " ] ", "x"} {
+		raw := append(append([]byte{}, base...), tail...)
+		if _, err := decodeCounters(raw, sumHex(raw)); err == nil {
+			t.Errorf("accepted the document followed by %q", tail)
+		}
+	}
+	raw := append(append([]byte{}, base...), " \n\t"...)
+	if _, err := decodeCounters(raw, sumHex(raw)); err != nil {
+		t.Errorf("trailing whitespace: %v", err)
+	}
+}

@@ -133,3 +133,16 @@ func TestCountersChangedSinceTheCaptureAreRefused(t *testing.T) {
 		t.Errorf("error %+v", w)
 	}
 }
+
+// Counters over MaxResponseBytes are an error saying so, never a cut
+// answer that has lost them.
+func TestCountersOverTheResponseLimit(t *testing.T) {
+	_, c, r, _ := countersCapture(t, jobOpts{limits: func(l *Limits) { l.MaxResponseBytes = 1024 }}, "pmu")
+	text, isErr := c.call("counters", map[string]any{"capture": r.Capture.Capture})
+	if !isErr {
+		t.Fatalf("answered %s", text)
+	}
+	if w := toolErrorOf(t, text); w.Code != string(capture.CodeTooLarge) || !strings.Contains(w.Next, "MaxResponseBytes") {
+		t.Errorf("error %+v", w)
+	}
+}

@@ -132,8 +132,10 @@ func decodeCounters(buf []byte, wantSHA256 string) (countersDoc, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return countersDoc{}, fmt.Errorf("not a counters document: %w", err)
 	}
-	if dec.More() {
-		return countersDoc{}, errors.New("not a counters document: more than one JSON value")
+	// More is false before a closing delimiter, so only a second Decode
+	// that meets the end proves nothing follows.
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		return countersDoc{}, errors.New("not a counters document: something follows the JSON object")
 	}
 	if err := doc.validate(); err != nil {
 		return countersDoc{}, err

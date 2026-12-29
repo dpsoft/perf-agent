@@ -108,7 +108,13 @@ func (s *Server) handleCounters(ctx context.Context, raw json.RawMessage) (mcpst
 	if err != nil {
 		return internalError(err), nil
 	}
-	return s.fitResult(out), nil
+	// The counters are answered whole or not at all: no cut of them keeps
+	// a figure an agent could use.
+	if max := s.lim.MaxResponseBytes; len(out) > max {
+		return toolError(capture.Errorf(capture.CodeTooLarge, "restart perf-agent-mcp with a larger --limit MaxResponseBytes=N",
+			"the counters of %s are %d bytes, over MaxResponseBytes=%d", key, len(out), max), nil), nil
+	}
+	return mcpstdio.Result{Text: string(out)}, nil
 }
 
 // readCountersOf reads capture key's manifest, then its counters file

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/dpsoft/perf-agent/internal/profilemodel"
 )
@@ -139,6 +140,11 @@ func (d *decoder) claim(raw json.RawMessage, path string) (Claim, error) {
 			err = str(f.Value, at, &c.Scope)
 		case "node":
 			err = str(f.Value, at, &c.Node)
+		case "process":
+			var pid uint32
+			if pid, err = processID(f.Value, at); err == nil {
+				c.Process = &pid
+			}
 		case "module":
 			var m string
 			if err = str(f.Value, at, &m); err == nil {
@@ -237,6 +243,17 @@ func object(raw json.RawMessage, path string) ([]Field, error) {
 }
 
 var errNotString = errors.New("must be a string")
+
+// processID is a claim's "process": a JSON integer from 0 to 2^32-1,
+// written in digits only.
+func processID(raw json.RawMessage, path string) (uint32, error) {
+	text := string(bytes.TrimSpace(raw))
+	n, err := strconv.ParseUint(text, 10, 32)
+	if err != nil || text == "" || text[0] == '+' {
+		return 0, fmt.Errorf("%s: must be a process ID, an integer from 0 to 4294967295, not %s", path, clip(text))
+	}
+	return uint32(n), nil
+}
 
 func str(raw json.RawMessage, path string, dst *string) error {
 	if firstByte(raw) != '"' {

@@ -56,11 +56,13 @@ func PolicyFor(metric string) (Rounding, bool) {
 		MetricQualityAmbiguous, MetricQualityGraphRefused, MetricQualityUnsampled,
 		MetricQualitySerializedTrue, MetricQualitySerializedFalse,
 		MetricQualitySerializedUnknown, MetricQualitySerializedMissing,
-		MetricQualityUnresolved, MetricQualityUnresolvedByModule, MetricQualityCollision:
+		MetricQualityUnresolved, MetricQualityUnresolvedByModule, MetricQualityCollision,
+		MetricIPC, MetricCacheMissesPerKinstr, MetricBranchMissesPerKinstr:
 		return roundRatio, true
 	case MetricCumulative, MetricSelf, MetricInexactPortion, MetricUnsampledPortion,
 		MetricSerializationTrue, MetricSerializationFalse, MetricSerializationUnknown, MetricSerializationMissing,
-		MetricExecutionsBelow, MetricKernelNamesObserved:
+		MetricExecutionsBelow, MetricKernelNamesObserved,
+		MetricCycles, MetricInstructions, MetricCacheMisses, MetricBranchMisses:
 		return roundExact, true
 	case MetricPerWorkDelta:
 		return roundPerWork, true
@@ -116,7 +118,7 @@ func (f Fact) Exact() (*big.Rat, bool) {
 	switch {
 	case f.Int != nil:
 		return new(big.Rat).SetInt64(*f.Int), true
-	case f.Ratio != nil && f.exact != nil:
+	case (f.Ratio != nil || f.Derived != nil) && f.exact != nil:
 		return new(big.Rat).Set(f.exact), true
 	}
 	return nil, false
@@ -126,7 +128,7 @@ func (f Fact) Exact() (*big.Rat, bool) {
 // a claim is compared in. Derived values use the policy's significant
 // figures; an unavailable fact has none.
 func (f Fact) Canonical() (string, bool) {
-	if f.Derived != nil {
+	if f.Derived != nil && f.exact == nil {
 		if f.policy.Kind != RoundSignificantFigures {
 			return "", false
 		}

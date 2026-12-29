@@ -50,14 +50,22 @@ type Explanation struct {
 	NextMeasurement string   `json:"next_measurement,omitzero"`
 }
 
-// Scopes a claim can have. An empty Scope is ScopeNode.
+// Scopes a claim can have. An empty Scope is ScopeNode. ScopeProcess is a
+// process's hardware counters, named by Claim.Process.
 const (
-	ScopeNode = "node"
-	ScopeView = "view"
+	ScopeNode    = "node"
+	ScopeView    = "view"
+	ScopeProcess = "process"
 )
 
+// Counters are the hardware counter facts a profile's capture recorded,
+// per process ID and metric. A figure that is not a complete measurement
+// is an unavailable fact whose reason says why.
+type Counters map[uint32]map[string]profilemodel.Fact
+
 // Claim is one structured statement of a fact's value. Node defaults to the
-// explanation's node at node scope and must be empty at view scope. Module
+// explanation's node at node scope and must be empty at view and process
+// scope; Process is set exactly at process scope. Module
 // is nil when the agent did not send one; a non-nil "" is the "no module"
 // key of unresolved_by_module.
 type Claim struct {
@@ -65,6 +73,7 @@ type Claim struct {
 	Metric      string  `json:"metric"`
 	Scope       string  `json:"scope,omitzero"`
 	Node        string  `json:"node,omitzero"`
+	Process     *uint32 `json:"process,omitzero"`
 	Module      *string `json:"module,omitzero"`
 	Denominator string  `json:"denominator,omitzero"`
 	Unit        string  `json:"unit,omitzero"`
@@ -131,6 +140,7 @@ const (
 	CodeUnresolvedNodeRef   Code = "unresolved_node_ref"
 	CodeGluedToClaim        Code = "glued_to_claim"
 	CodeUnknownNode         Code = "unknown_node"
+	CodeUnknownProcess      Code = "unknown_process"
 	CodeUnknownMetric       Code = "unknown_metric"
 	CodeDiffMetric          Code = "diff_metric"
 	CodeWrongScope          Code = "wrong_scope"
@@ -150,12 +160,14 @@ const (
 
 // EngineValue is the engine's fact for a claim's metric and scope. Value is
 // Fact.Canonical(), the form claims are compared in, and is empty when the
-// fact is unavailable; Reason then says why. Node is empty at view scope;
-// Module is set only for unresolved_by_module.
+// fact is unavailable; Reason then says why. Node is empty at view and
+// process scope; Process is set exactly at process scope; Module is set
+// only for unresolved_by_module.
 type EngineValue struct {
 	Metric      string              `json:"metric"`
 	Scope       string              `json:"scope"`
 	Node        profilemodel.NodeID `json:"node,omitzero"`
+	Process     *uint32             `json:"process,omitzero"`
 	Module      *string             `json:"module,omitzero"`
 	Denominator string              `json:"denominator,omitzero"`
 	Unit        string              `json:"unit"`

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -62,7 +63,7 @@ func isDiffMetric(metric string) bool {
 // claimable is every metric a claim can name, sorted, for messages.
 var claimable = func() []string {
 	ms := slices.Concat(slices.Collect(maps.Keys(nodeFacts)), slices.Collect(maps.Keys(qualityFacts)),
-		[]string{profilemodel.MetricQualityUnresolvedByModule, profilemodel.MetricUnsampledPortion})
+		[]string{profilemodel.MetricQualityUnresolvedByModule, profilemodel.MetricUnsampledPortion}, profilemodel.CounterMetrics())
 	slices.Sort(ms)
 	return ms
 }()
@@ -88,6 +89,17 @@ func Metrics() []string { return slices.Clone(claimable) }
 // text echoed in it cut to maxEcho characters, and nothing is accepted when
 // there is one. v must not be nil.
 func Check(v *profilemodel.View, exps []Explanation, lim Limits) Result {
+	return CheckWithCounters(v, nil, "", exps, lim)
+}
+
+// noCountersReason is why a process claim fails when the caller gave no
+// counters and no reason.
+const noCountersReason = "this profile was not opened from a capture with counters"
+
+// CheckWithCounters is Check with the hardware counters of v's capture,
+// which process-scope claims are checked against. With c nil a process
+// claim is an unavailable fact, for why.
+func CheckWithCounters(v *profilemodel.View, c Counters, why string, exps []Explanation, lim Limits) Result {
 	r := Result{}
 	for _, e := range exps {
 		r.Figures += len(e.Claims)
@@ -95,29 +107,31 @@ func Check(v *profilemodel.View, exps []Explanation, lim Limits) Result {
 	if r.Failures = limitFailures(exps, lim); len(r.Failures) > 0 {
 		return r
 	}
-	c := &checker{
-		v:       v,
-		facts:   map[profilemodel.NodeID]factsOrErr{},
-		quality: map[profilemodel.NodeID]qualityOrErr{},
-		ids:     map[string]claimDef{},
+	ch := &checker{
+		v:          v,
+		facts:      map[profilemodel.NodeID]factsOrErr{},
+		quality:    map[profilemodel.NodeID]qualityOrErr{},
+		ids:        map[string]claimDef{},
+		counters:   c,
+		noCounters: cmp.Or(why, noCountersReason),
 	}
 	checked := make([]Checked, len(exps))
 	for i, e := range exps {
-		checked[i] = c.explanation(i, e)
+		checked[i] = ch.explanation(i, e)
 	}
 	refs := map[profilemodel.NodeID]struct{}{}
 	for i, e := range exps {
-		ch := &checked[i]
-		c.placed = map[string]bool{}
-		ch.Prose = c.text(i, e.Prose, refs)
+		out := &checked[i]
+		ch.placed = map[string]bool{}
+		out.Prose = ch.text(i, e.Prose, refs)
 		for _, h := range e.Hypotheses {
-			ch.Hypotheses = append(ch.Hypotheses, c.text(i, h, refs))
+			out.Hypotheses = append(out.Hypotheses, ch.text(i, h, refs))
 		}
-		ch.NextMeasurement = c.text(i, e.NextMeasurement, refs)
-		c.unplaced(i, e)
+		out.NextMeasurement = ch.text(i, e.NextMeasurement, refs)
+		ch.unplaced(i, e)
 	}
 	r.References = len(refs)
-	r.Failures = c.failures
+	r.Failures = ch.failures
 	if len(r.Failures) == 0 {
 		r.OK, r.Checked = true, checked
 	}
@@ -184,6 +198,10 @@ type checker struct {
 	quality     map[profilemodel.NodeID]qualityOrErr
 	viewQuality *profilemodel.Quality
 	ids         map[string]claimDef // claim ID -> where it was first defined
+	// counters are the profile's capture's hardware counters, nil when it
+	// has none; noCounters then says why.
+	counters   Counters
+	noCounters string
 	// placed are the claim IDs the current explanation's text places.
 	placed   map[string]bool
 	failures []Failure
@@ -408,7 +426,8 @@ func (e *claimError) Error() string { return e.msg }
 // target is what a claim is about once its scope and node are settled.
 type target struct {
 	metric, scope string
-	node          profilemodel.NodeID // "" at view scope
+	node          profilemodel.NodeID // "" at view and process scope
+	process       *uint32             // set exactly at process scope
 	module        *string
 }
 
@@ -436,24 +455,44 @@ func (c *checker) claim(i, j int, e Explanation, cl Claim) (CheckedClaim, bool) 
 	switch {
 	case isDiffMetric(t.metric):
 		return fail(CodeDiffMetric, "%s compares two profiles: diff reports it, and a claim about one view cannot state it", t.metric)
-	case nodeFacts[t.metric] == nil && !isQuality(t.metric) && t.metric != profilemodel.MetricUnsampledPortion:
+	case nodeFacts[t.metric] == nil && !isQuality(t.metric) && t.metric != profilemodel.MetricUnsampledPortion && !profilemodel.IsCounterMetric(t.metric):
 		return fail(CodeUnknownMetric, "metric %q is not a fact a claim can state; one of: %s", clip(t.metric), strings.Join(claimable, ", "))
 	}
+	processFact := `%s is a process's hardware counter: claim it with "scope": "process" and "process", the PID`
 	switch t.scope {
 	case "", ScopeNode:
 		t.scope = ScopeNode
+		if profilemodel.IsCounterMetric(t.metric) {
+			return fail(CodeWrongScope, processFact, t.metric)
+		}
 		if t.metric == profilemodel.MetricUnsampledPortion {
 			return fail(CodeWrongScope, `unsampled_portion is a view-level fact: claim it with "scope": "view" and no node`)
 		}
 	case ScopeView:
+		if profilemodel.IsCounterMetric(t.metric) {
+			return fail(CodeWrongScope, processFact, t.metric)
+		}
 		if !isQuality(t.metric) && t.metric != profilemodel.MetricUnsampledPortion {
 			return fail(CodeWrongScope, `%s is a node-level fact: claim it with "scope": "node" (the default) and a node`, t.metric)
 		}
 		if cl.Node != "" {
 			return fail(CodeWrongScope, `a view-level claim takes no node: drop "node" or claim the node-level fact with "scope": "node"`)
 		}
+	case ScopeProcess:
+		switch {
+		case !profilemodel.IsCounterMetric(t.metric):
+			return fail(CodeWrongScope, `%s is a node-level or view-level fact, not a process's counter: claim it with "scope": "node" or "view"`, t.metric)
+		case cl.Node != "":
+			return fail(CodeWrongScope, `a process claim takes no node: drop "node"`)
+		case cl.Process == nil:
+			return fail(CodeWrongScope, `a process claim needs "process", the PID it is about, as counters lists it`)
+		}
+		t.process = new(*cl.Process)
 	default:
-		return fail(CodeWrongScope, `scope must be "node" or "view", not %q`, clip(t.scope))
+		return fail(CodeWrongScope, `scope must be "node", "view" or "process", not %q`, clip(t.scope))
+	}
+	if t.scope != ScopeProcess && cl.Process != nil {
+		return fail(CodeWrongScope, `"process" belongs to a claim with "scope": "process": drop it from this %s claim`, t.scope)
 	}
 	if t.module != nil && t.metric != profilemodel.MetricQualityUnresolvedByModule {
 		return fail(CodeModuleNotApplicable, `"module" applies only to %s: drop it from this %s claim`, profilemodel.MetricQualityUnresolvedByModule, t.metric)
@@ -479,6 +518,9 @@ func (c *checker) claim(i, j int, e Explanation, cl Claim) (CheckedClaim, bool) 
 	policy, _ := profilemodel.PolicyFor(t.metric)
 	ev := EngineValue{Metric: t.metric, Scope: t.scope, Node: t.node, Denominator: fact.Denominator,
 		Unit: fact.Unit, Rounding: policy.String(), Status: fact.Status, Reason: fact.Reason}
+	if t.process != nil {
+		ev.Process = new(*t.process)
+	}
 	if t.module != nil {
 		ev.Module = new(*t.module) // a copy: the result never aliases the caller's claims
 	}
@@ -530,6 +572,9 @@ func (c *checker) claim(i, j int, e Explanation, cl Claim) (CheckedClaim, bool) 
 // to Quality (view) or NodeQuality (node), every other metric to its field
 // of View.Facts.
 func (c *checker) engineFact(t target) (profilemodel.Fact, error) {
+	if t.scope == ScopeProcess {
+		return c.counterFact(t)
+	}
 	if t.scope == ScopeView {
 		if t.metric == profilemodel.MetricUnsampledPortion {
 			return c.v.UnsampledPortion()
@@ -548,6 +593,30 @@ func (c *checker) engineFact(t target) (profilemodel.Fact, error) {
 		return profilemodel.Fact{}, err
 	}
 	return nodeFacts[t.metric](&pf), nil
+}
+
+// counterFact is t's process's counter fact. With no counters for the
+// profile it is unavailable for the reason the caller gave; a process the
+// counters do not list is unknown_process; a metric they do not hold for
+// the process (a ratio over an event it could not count) is unavailable.
+func (c *checker) counterFact(t target) (profilemodel.Fact, error) {
+	if c.counters == nil {
+		return profilemodel.Fact{}, &claimError{CodeUnavailableFact, fmt.Sprintf("%s is unavailable: %s", t.metric, c.noCounters)}
+	}
+	facts, ok := c.counters[*t.process]
+	if !ok {
+		pids := slices.Sorted(maps.Keys(c.counters))
+		listed := make([]string, len(pids))
+		for i, p := range pids {
+			listed[i] = strconv.FormatUint(uint64(p), 10)
+		}
+		return profilemodel.Fact{}, &claimError{CodeUnknownProcess,
+			fmt.Sprintf("process %d has no counters in this capture; the processes with counters are: %s", *t.process, strings.Join(listed, ", "))}
+	}
+	if f, ok := facts[t.metric]; ok {
+		return f, nil
+	}
+	return profilemodel.CounterUnavailable(t.metric, "not derived for this process: an operand was not counted"), nil
 }
 
 // qualityFact reads t's metric from q. unresolved_by_module needs a module

@@ -17,6 +17,8 @@ var allMetrics = []string{
 	MetricQualitySerializedTrue, MetricQualitySerializedFalse,
 	MetricQualitySerializedUnknown, MetricQualitySerializedMissing,
 	MetricQualityUnresolved, MetricQualityUnresolvedByModule, MetricQualityCollision,
+	MetricCycles, MetricInstructions, MetricCacheMisses, MetricBranchMisses,
+	MetricIPC, MetricCacheMissesPerKinstr, MetricBranchMissesPerKinstr,
 }
 
 func TestRoundingForIsUnchanged(t *testing.T) {
@@ -27,11 +29,12 @@ func TestRoundingForIsUnchanged(t *testing.T) {
 		MetricSerializationUnknown: "exact", MetricSerializationMissing: "exact",
 		MetricExecutionsBelow: "exact", MetricKernelNamesObserved: "exact",
 		MetricPerWorkDelta: "3 significant figures",
+		MetricCycles: "exact", MetricInstructions: "exact", MetricCacheMisses: "exact", MetricBranchMisses: "exact",
 	}
 	for _, m := range allMetrics {
 		w, ok := want[m]
 		if !ok {
-			w = "0.001 ratio" // the quality_* metrics
+			w = "0.001 ratio" // the quality_* metrics and the counter rates
 		}
 		if got := RoundingFor(m); got != w {
 			t.Errorf("RoundingFor(%q) = %q, want %q", m, got, w)

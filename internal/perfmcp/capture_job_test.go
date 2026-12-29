@@ -103,6 +103,8 @@ type jobOpts struct {
 	caps     capture.CapSet
 	live     bool
 	profiles string
+	// output gives the server an output directory, so it can render.
+	output bool
 	// setup runs on the new server before its maintenance starts.
 	setup func(*Server)
 }
@@ -143,6 +145,9 @@ func newJobEnv(t *testing.T, o jobOpts) *jobEnv {
 		cfg.ProfilesDir = o.profiles
 	}
 	cfg.Live = o.live
+	if o.output {
+		cfg.OutputDir = t.TempDir()
+	}
 	cfg.Limits = jobLimits()
 	if o.limits != nil {
 		o.limits(&cfg.Limits)

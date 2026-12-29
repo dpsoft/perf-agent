@@ -49,6 +49,15 @@ const ExeclogFile = "gpu.execlog"
 // JSON, written by the pmu mode.
 const PMUFile = "pmu.json"
 
+// MaxCountersBytes bounds PMUFile. The document holds a few hundred bytes
+// per process, so a larger one is not perf-agent's.
+const MaxCountersBytes int64 = 4 << 20
+
+// CountersBound is the most PMUFile may hold under a server whose profiles
+// may hold maxProfile: MaxCountersBytes, or less when profiles are bounded
+// lower.
+func CountersBound(maxProfile int64) int64 { return min(MaxCountersBytes, maxProfile) }
+
 // OutputFile is the profile file name a profile mode (IsProfileMode)
 // writes inside the staging directory.
 func OutputFile(m Mode) string { return string(m) + ".pb.gz" }

@@ -29,7 +29,7 @@ func TestRoundingForIsUnchanged(t *testing.T) {
 		MetricSerializationUnknown: "exact", MetricSerializationMissing: "exact",
 		MetricExecutionsBelow: "exact", MetricKernelNamesObserved: "exact",
 		MetricPerWorkDelta: "3 significant figures",
-		MetricCycles: "exact", MetricInstructions: "exact", MetricCacheMisses: "exact", MetricBranchMisses: "exact",
+		MetricCycles:       "exact", MetricInstructions: "exact", MetricCacheMisses: "exact", MetricBranchMisses: "exact",
 	}
 	for _, m := range allMetrics {
 		w, ok := want[m]

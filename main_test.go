@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"github.com/dpsoft/perf-agent/internal/gpuquota"
+	"github.com/dpsoft/perf-agent/metrics"
 	"github.com/dpsoft/perf-agent/perfagent"
 	"os"
 	"strconv"
@@ -128,5 +129,22 @@ func TestMainParsesGPUMaxWorkers(t *testing.T) {
 	}
 	if opts, err := gpuMaxWorkersOptions("", 0, 0, 0); err != nil || len(opts) != 0 {
 		t.Errorf("no flags: %d options, %v", len(opts), err)
+	}
+}
+
+// --pmu-output picks its format by extension: JSON for .json, text for
+// anything else, which keeps auto-named .txt files as they were.
+func TestPMUExporterByExtension(t *testing.T) {
+	var w strings.Builder
+	if _, ok := pmuExporter("out/run.json", false, &w).(*metrics.PMUJSONExporter); !ok {
+		t.Error(".json did not select the JSON exporter")
+	}
+	for _, path := range []string{"", "run.txt", "run.JSON.txt", "run"} {
+		if _, ok := pmuExporter(path, true, &w).(*metrics.ConsoleExporter); !ok {
+			t.Errorf("%q did not select the console exporter", path)
+		}
+	}
+	if c := pmuExporter("run.txt", true, &w).(*metrics.ConsoleExporter); !c.PerPID || c.Writer != &w {
+		t.Errorf("console exporter = %+v", c)
 	}
 }

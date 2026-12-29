@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -24,15 +25,30 @@ type recordReader interface {
 	Close() error
 }
 
+// pmuSource reads the hardware counter totals: per process, summed over
+// CPUs, and what they missed.
+type pmuSource interface {
+	Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error)
+}
+
 type CPUUsageCollector struct {
 	reader  recordReader
 	done    chan struct{} // closed when the reader goroutine returns
 	readErr error         // why the reader stopped early; read after done
 
+	source pmuSource                       // nil when hardware counters are off
+	avail  [pmuNrEvents]metrics.EventAvail // per event, whether it is counted
+
 	mu       sync.Mutex // guards the fields below
 	metrics  map[uint32]*PidMetrics
 	consumed uint64 // per-process records folded in
 	root     uint32 // the followed root, in follow mode
+	started  time.Time
+	// final is set once Stop has read the totals; they no longer change.
+	final   bool
+	stopped time.Time
+	totals  map[uint32]cpuPmuAcc
+	loss    metrics.PMULoss
 }
 
 type CpuStat struct {
@@ -47,9 +63,6 @@ type PidStat struct {
 	_pad0         uint32 // Alignment padding
 	DeltaNs       uint64 // On-CPU time
 	RunqLatencyNs uint64 // Runqueue wait time (wakeup to switch)
-	Cycles        uint64
-	Instructions  uint64
-	CacheMisses   uint64
 	Timestamp     uint64
 	PrevState     uint8 // Why switched out: 0=running, 1=sleep, 2=io
 	Preempt       uint8 // Was preempted?
@@ -65,12 +78,9 @@ const (
 
 // PidMetrics holds accumulated metrics for a PID
 type PidMetrics struct {
-	OnCPUHist         *hdrhistogram.Histogram // Time on CPU per switch
-	RunqLatencyHist   *hdrhistogram.Histogram // Time waiting in runqueue
-	TotalCycles       uint64
-	TotalInstructions uint64
-	TotalCacheMisses  uint64
-	SampleCount       uint64
+	OnCPUHist       *hdrhistogram.Histogram // Time on CPU per switch
+	RunqLatencyHist *hdrhistogram.Histogram // Time waiting in runqueue
+	SampleCount     uint64
 	// Task state counters
 	PreemptedCount uint64 // Switched out while running (preempted)
 	VoluntaryCount uint64 // Voluntary sleep (interruptible)
@@ -85,6 +95,23 @@ func NewCPUUsageCollector(objs *cpuObjects) (*CPUUsageCollector, error) {
 	return newCollector(reader), nil
 }
 
+// noCounters is the source when no hardware counter could be opened: no
+// totals, so every figure is unavailable with the reason in avail.
+type noCounters struct{}
+
+func (noCounters) Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error) {
+	return nil, metrics.PMULoss{}, nil
+}
+
+// useCounters makes snapshots carry hardware counter figures read from
+// src, or, with src nil, figures stating why none could be counted.
+func (c *CPUUsageCollector) useCounters(src pmuSource, avail [pmuNrEvents]metrics.EventAvail) {
+	if src == nil {
+		src = noCounters{}
+	}
+	c.source, c.avail = src, avail
+}
+
 func newCollector(r recordReader) *CPUUsageCollector {
 	return &CPUUsageCollector{reader: r, metrics: make(map[uint32]*PidMetrics)}
 }
@@ -92,6 +119,9 @@ func newCollector(r recordReader) *CPUUsageCollector {
 // Start runs the reader goroutine, which folds records in as they arrive
 // until Stop.
 func (c *CPUUsageCollector) Start() {
+	c.mu.Lock()
+	c.started = time.Now()
+	c.mu.Unlock()
 	c.done = make(chan struct{})
 	go c.run()
 }
@@ -113,19 +143,93 @@ func (c *CPUUsageCollector) run() {
 // Stop ends collection. freeze stops the producer and waits for handlers
 // already past its check; their records are then in the ring. Flush makes
 // the reader return everything pending and then ErrFlushed, so every record
-// submitted before the freeze is folded in before the reader closes. Any
-// error means the metrics may be incomplete: a freeze that did not confirm
-// the producer stopped, or a reader that stopped early on an error.
-// Collection ends either way.
+// submitted before the freeze is folded in before the reader closes. The
+// counter totals are read once, after that, and are final. Any error means
+// the metrics may be incomplete: a freeze that did not confirm the producer
+// stopped, a reader that stopped early on an error, or totals that could
+// not be read. Collection ends either way.
 func (c *CPUUsageCollector) Stop(freeze func() error) error {
 	ferr := freeze()
+	stopped := time.Now()
+	var rerr error
 	if err := c.reader.Flush(); err != nil {
 		_ = c.reader.Close() // the read returns ErrClosed instead
 		<-c.done
-		return errors.Join(ferr, c.readErr, fmt.Errorf("flush PMU ring buffer: %w", err))
+		rerr = fmt.Errorf("flush PMU ring buffer: %w", err)
+	} else {
+		<-c.done
+		rerr = c.reader.Close()
 	}
-	<-c.done
-	return errors.Join(ferr, c.readErr, c.reader.Close())
+	return errors.Join(ferr, c.readErr, rerr, c.readFinalTotals(ferr != nil, stopped))
+}
+
+// readFinalTotals reads the counter totals for the last time.
+func (c *CPUUsageCollector) readFinalTotals(freezeIncomplete bool, stopped time.Time) error {
+	var totals map[uint32]cpuPmuAcc
+	var loss metrics.PMULoss
+	var err error
+	if c.source != nil {
+		if totals, loss, err = c.source.Totals(); err != nil {
+			err = fmt.Errorf("read PMU totals: %w", err)
+		}
+	}
+	loss.FreezeIncomplete = freezeIncomplete
+	c.mu.Lock()
+	c.final, c.stopped, c.totals, c.loss = true, stopped, totals, loss
+	c.mu.Unlock()
+	return err
+}
+
+// currentTotals is the totals a snapshot reports: the final ones after
+// Stop, otherwise a read of the counts so far. That read copies each
+// per-CPU value while the handler may be adding a slice to it, so its
+// fields need not come from the same slices: it is marked a live read.
+// Called with c.mu held.
+func (c *CPUUsageCollector) currentTotals() (map[uint32]cpuPmuAcc, metrics.PMULoss, time.Duration, bool) {
+	if c.source == nil {
+		return nil, metrics.PMULoss{}, 0, false
+	}
+	if c.final {
+		return c.totals, c.loss, c.stopped.Sub(c.started), true
+	}
+	totals, loss, err := c.source.Totals()
+	if err != nil {
+		log.Printf("read PMU totals: %v", err)
+		return nil, metrics.PMULoss{}, 0, false
+	}
+	loss.LiveRead = true
+	return totals, loss, time.Since(c.started), true
+}
+
+// pmuCounters states one set of totals as metrics.
+func (c *CPUUsageCollector) pmuCounters(acc cpuPmuAcc, loss metrics.PMULoss, window time.Duration) *metrics.PMUCounters {
+	p := metrics.BuildPMU(metrics.PMUInput{
+		Avail:      c.avail,
+		Raw:        acc.Raw,
+		Estimate:   acc.Estimate,
+		Enabled:    acc.Enabled,
+		Running:    acc.Running,
+		Unmeasured: acc.Unmeasured,
+		Loss:       loss,
+		WindowNs:   uint64(max(window, 0)),
+	})
+	return &p
+}
+
+// legacyHardwareCounters is the HardwareCounterStats view of p: raw counts,
+// available only when cycles were measured.
+func legacyHardwareCounters(p *metrics.PMUCounters) metrics.HardwareCounterStats {
+	if p == nil || p.Events["cycles"].Status == metrics.PMUUnavailable {
+		return metrics.HardwareCounterStats{}
+	}
+	return metrics.HardwareCounterStats{
+		Available:    true,
+		Cycles:       p.Events["cycles"].Raw,
+		Instructions: p.Events["instructions"].Raw,
+		CacheMisses:  p.Events["cache_misses"].Raw,
+		IPC:          p.Ratios["ipc"].Value,
+		MissRate:     p.Ratios["cache_misses_per_kinstr"].Value,
+	}
 }
 
 func (c *CPUUsageCollector) handle(raw []byte) {
@@ -180,10 +284,6 @@ func (c *CPUUsageCollector) recordPidStat(ps *PidStat) {
 		}
 	}
 
-	// Accumulate hardware counter values
-	m.TotalCycles += ps.Cycles
-	m.TotalInstructions += ps.Instructions
-	m.TotalCacheMisses += ps.CacheMisses
 	m.SampleCount++
 
 	// Track task state when switched out
@@ -226,9 +326,43 @@ func (c *CPUUsageCollector) PrintMetricsRootFirst(root uint32) {
 	if i := slices.Index(pids, root); i > 0 {
 		pids = append(append([]uint32{root}, pids[:i]...), pids[i+1:]...)
 	}
+	counters, _ := c.countersLocked()
 	for _, pid := range pids {
 		fmt.Printf("\n=== PMU Metrics (PID: %d) ===\n", pid)
-		printSinglePIDMetrics(metrics[pid])
+		printSinglePIDMetrics(metrics[pid], counters[pid])
+	}
+}
+
+// countersLocked states the counter totals per process and summed over
+// them, or returns nils when hardware counters are off. Called with c.mu
+// held.
+func (c *CPUUsageCollector) countersLocked() (map[uint32]*metrics.PMUCounters, *metrics.PMUCounters) {
+	totals, loss, window, counted := c.currentTotals()
+	if !counted {
+		return nil, nil
+	}
+	per := make(map[uint32]*metrics.PMUCounters, len(c.metrics))
+	var sum cpuPmuAcc
+	for pid := range c.metrics {
+		per[pid] = c.pmuCounters(totals[pid], loss, window)
+	}
+	for pid, acc := range totals {
+		if _, ok := per[pid]; !ok {
+			per[pid] = c.pmuCounters(acc, loss, window)
+		}
+		sum.add(acc)
+	}
+	return per, c.pmuCounters(sum, loss, window)
+}
+
+// add adds o's totals to a.
+func (a *cpuPmuAcc) add(o cpuPmuAcc) {
+	for e := range pmuNrEvents {
+		a.Raw[e] += o.Raw[e]
+		a.Estimate[e] += o.Estimate[e]
+		a.Enabled[e] += o.Enabled[e]
+		a.Running[e] += o.Running[e]
+		a.Unmeasured[e] += o.Unmeasured[e]
 	}
 }
 
@@ -245,11 +379,12 @@ func (c *CPUUsageCollector) PrintMetrics(systemWide bool, perPID bool) {
 		return
 	}
 
+	counters, admitted := c.countersLocked()
 	if !systemWide {
 		// Targeted mode (single PID)
 		for pid, m := range metrics {
 			fmt.Printf("\n=== PMU Metrics (PID: %d) ===\n", pid)
-			printSinglePIDMetrics(m)
+			printSinglePIDMetrics(m, counters[pid])
 		}
 		return
 	}
@@ -260,17 +395,18 @@ func (c *CPUUsageCollector) PrintMetrics(systemWide bool, perPID bool) {
 		fmt.Printf("Profiled %d processes\n", len(metrics))
 		for pid, m := range metrics {
 			fmt.Printf("\n--- PID %d ---\n", pid)
-			printSinglePIDMetrics(m)
+			printSinglePIDMetrics(m, counters[pid])
 		}
 	} else {
 		// System-wide aggregate (default)
 		fmt.Printf("\n=== PMU Metrics (System-Wide) ===\n")
-		printAggregateMetrics(metrics)
+		printAggregateMetrics(metrics, admitted)
 	}
 }
 
-// printSinglePIDMetrics prints metrics for a single PID
-func printSinglePIDMetrics(m *PidMetrics) {
+// printSinglePIDMetrics prints metrics for a single PID; counters is nil
+// when hardware counters are off.
+func printSinglePIDMetrics(m *PidMetrics, counters *metrics.PMUCounters) {
 	fmt.Printf("Samples: %d\n", m.SampleCount)
 
 	// On-CPU time histogram stats
@@ -309,30 +445,17 @@ func printSinglePIDMetrics(m *PidMetrics) {
 			float64(m.IOWaitCount)/float64(totalSwitches)*100, m.IOWaitCount)
 	}
 
-	// Hardware counters
-	if m.TotalCycles > 0 || m.TotalInstructions > 0 {
-		fmt.Printf("\nHardware Counters:\n")
-		fmt.Printf("  Total Cycles:       %d\n", m.TotalCycles)
-		fmt.Printf("  Total Instructions: %d\n", m.TotalInstructions)
-		fmt.Printf("  Total Cache Misses: %d\n", m.TotalCacheMisses)
-
-		if m.TotalCycles > 0 {
-			ipc := float64(m.TotalInstructions) / float64(m.TotalCycles)
-			fmt.Printf("  IPC (Instr/Cycle):  %.3f\n", ipc)
-		}
-		if m.TotalInstructions > 0 {
-			missRate := float64(m.TotalCacheMisses) / float64(m.TotalInstructions) * 1000
-			fmt.Printf("  Cache Misses/1K Instr: %.3f\n", missRate)
-		}
+	if counters != nil {
+		metrics.WriteHardwareCounters(os.Stdout, counters, false)
 	} else {
 		fmt.Printf("\nHardware Counters: not available\n")
 	}
 }
 
-// printAggregateMetrics prints aggregated metrics for system-wide mode
-func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
+// printAggregateMetrics prints aggregated metrics for system-wide mode;
+// admitted is nil when hardware counters are off.
+func printAggregateMetrics(metricsMap map[uint32]*PidMetrics, admitted *metrics.PMUCounters) {
 	var totalSamples uint64
-	var totalCycles, totalInstructions, totalCacheMisses uint64
 	var totalPreempted, totalVoluntary, totalIOWait uint64
 
 	// Aggregate histograms for latency metrics
@@ -341,9 +464,6 @@ func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
 
 	for _, m := range metricsMap {
 		totalSamples += m.SampleCount
-		totalCycles += m.TotalCycles
-		totalInstructions += m.TotalInstructions
-		totalCacheMisses += m.TotalCacheMisses
 		totalPreempted += m.PreemptedCount
 		totalVoluntary += m.VoluntaryCount
 		totalIOWait += m.IOWaitCount
@@ -393,18 +513,10 @@ func printAggregateMetrics(metricsMap map[uint32]*PidMetrics) {
 			float64(totalIOWait)/float64(totalSwitches)*100, totalIOWait)
 	}
 
-	fmt.Printf("\nHardware Counters:\n")
-	fmt.Printf("  Total Cycles:           %d\n", totalCycles)
-	fmt.Printf("  Total Instructions:     %d\n", totalInstructions)
-	fmt.Printf("  Total Cache Misses:     %d\n", totalCacheMisses)
-
-	if totalCycles > 0 {
-		ipc := float64(totalInstructions) / float64(totalCycles)
-		fmt.Printf("  IPC (Instr/Cycle):      %.2f\n", ipc)
-	}
-	if totalInstructions > 0 {
-		missRate := float64(totalCacheMisses) / float64(totalInstructions) * 1000
-		fmt.Printf("  Cache Misses/1K Instr:  %.2f\n", missRate)
+	if admitted != nil {
+		metrics.WriteHardwareCounters(os.Stdout, admitted, true)
+	} else {
+		fmt.Printf("\nHardware Counters: not available\n")
 	}
 }
 
@@ -414,6 +526,7 @@ func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapsho
 	defer c.mu.Unlock()
 	snapshot := metrics.NewMetricsSnapshot(systemWide)
 	snapshot.Root = c.root
+	totals, loss, window, counted := c.currentTotals()
 
 	for pid, m := range c.metrics {
 		pm := &metrics.ProcessMetrics{
@@ -445,26 +558,24 @@ func (c *CPUUsageCollector) GetSnapshot(systemWide bool) *metrics.MetricsSnapsho
 				IOWaitCount:    m.IOWaitCount,
 			},
 		}
-
-		// Hardware counters
-		if m.TotalCycles > 0 || m.TotalInstructions > 0 {
-			pm.HardwareCounters = metrics.HardwareCounterStats{
-				Available:    true,
-				Cycles:       m.TotalCycles,
-				Instructions: m.TotalInstructions,
-				CacheMisses:  m.TotalCacheMisses,
-			}
-			if m.TotalCycles > 0 {
-				pm.HardwareCounters.IPC = float64(m.TotalInstructions) / float64(m.TotalCycles)
-			}
-			if m.TotalInstructions > 0 {
-				pm.HardwareCounters.MissRate = float64(m.TotalCacheMisses) / float64(m.TotalInstructions) * 1000
-			}
-		}
-
 		snapshot.AddProcess(pid, pm)
 	}
+	if !counted {
+		return snapshot
+	}
 
+	var sum cpuPmuAcc
+	for pid, acc := range totals {
+		if _, ok := snapshot.Processes[pid]; !ok {
+			snapshot.AddProcess(pid, &metrics.ProcessMetrics{PID: pid})
+		}
+		sum.add(acc)
+	}
+	for pid, pm := range snapshot.Processes {
+		pm.PMU = c.pmuCounters(totals[pid], loss, window)
+		pm.HardwareCounters = legacyHardwareCounters(pm.PMU)
+	}
+	snapshot.Admitted = c.pmuCounters(sum, loss, window)
 	return snapshot
 }
 

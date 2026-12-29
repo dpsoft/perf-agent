@@ -18,6 +18,7 @@ import (
 type PMUMonitor struct {
 	objs      *cpuObjects
 	hwPerf    *HardwarePerfEvents
+	avail     [pmuNrEvents]metrics.EventAvail // per event, whether it is counted
 	tp        link.Link
 	collector *CPUUsageCollector
 	stop      func() error // ends collection once; later calls return the first result
@@ -58,25 +59,32 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 		cpuList[i] = int(id)
 	}
 
-	var hwPerf *HardwarePerfEvents
-	hwPerf, err = NewHardwarePerfEvents(cpuList)
-	if err != nil {
-		log.Printf("Hardware perf counters unavailable (running in VM?): %v", err)
+	hwPerf, avail := NewHardwarePerfEvents(cpuList)
+	if hwPerf == nil {
+		log.Printf("Hardware perf counters unavailable (running in VM?): %s", avail[0].Reason)
 	} else {
-		err = hwPerf.AttachToMaps(
+		readers := [pmuNrEvents]*ebpf.Map{
 			cpuObjs.CpuCyclesReader,
 			cpuObjs.CpuInstructionsReader,
 			cpuObjs.CacheMissesReader,
-		)
-		if err != nil {
+			cpuObjs.BranchMissesReader,
+		}
+		if err := hwPerf.AttachToMaps(readers); err != nil {
 			log.Printf("Failed to attach HW counters to maps: %v", err)
 			_ = hwPerf.Close()
 			hwPerf = nil
+			for i := range avail {
+				avail[i] = metrics.EventAvail{Name: avail[i].Name, Reason: err.Error()}
+			}
+		} else if err := hwPerf.EnableInBPF(cpuObjs.HwCountersEnabled); err != nil {
+			log.Printf("Failed to enable HW counters in eBPF: %v", err)
 		} else {
-			if err := hwPerf.EnableInBPF(cpuObjs.HwCountersEnabled); err != nil {
-				log.Printf("Failed to enable HW counters in eBPF: %v", err)
-			} else {
-				log.Println("Hardware perf counters enabled (cycles, instructions, cache misses)")
+			for _, a := range avail {
+				if a.Present {
+					log.Printf("Hardware counter %s enabled", a.Name)
+				} else {
+					log.Printf("Hardware counter %s not available: %s", a.Name, a.Reason)
+				}
 			}
 		}
 	}
@@ -119,8 +127,14 @@ func NewPMUMonitor(pid int, systemWide bool, cpus []uint, follow *proctree.Track
 	monitor := &PMUMonitor{
 		objs:      cpuObjs,
 		hwPerf:    hwPerf,
+		avail:     avail,
 		tp:        tp,
 		collector: collector,
+	}
+	if hwPerf != nil {
+		collector.useCounters(monitor, avail)
+	} else {
+		collector.useCounters(nil, avail)
 	}
 	monitor.stop = onceStop(collector, monitor.freeze)
 	collector.Start()
@@ -146,6 +160,40 @@ func (m *PMUMonitor) freeze() error {
 		return fmt.Errorf("wait for running PMU handlers: membarrier: %w", errno)
 	}
 	return nil
+}
+
+// Totals reads every process's counter totals, summed over CPUs, and the
+// loss counts.
+func (m *PMUMonitor) Totals() (map[uint32]cpuPmuAcc, metrics.PMULoss, error) {
+	totals := make(map[uint32]cpuPmuAcc)
+	var (
+		tgid uint32
+		per  []cpuPmuAcc
+	)
+	it := m.objs.PmuAccMap.Iterate()
+	for it.Next(&tgid, &per) {
+		var sum cpuPmuAcc
+		for _, a := range per {
+			sum.add(a)
+		}
+		totals[tgid] = sum
+	}
+	if err := it.Err(); err != nil {
+		return nil, metrics.PMULoss{}, fmt.Errorf("read pmu_acc_map: %w", err)
+	}
+
+	var stats []cpuPmuStats
+	if err := m.objs.PmuStatsMap.Lookup(uint32(0), &stats); err != nil {
+		return nil, metrics.PMULoss{}, fmt.Errorf("read pmu_stats_map: %w", err)
+	}
+	var loss metrics.PMULoss
+	for _, s := range stats {
+		loss.ReadErrors += s.ReadErrors
+		loss.Gaps += s.Gaps
+		loss.GapEnabledNs += s.GapEnabledNs
+		loss.InsertFailures += s.InsertFailures
+	}
+	return totals, loss, nil
 }
 
 // onceStop returns a stop that ends c's collection on its first call and

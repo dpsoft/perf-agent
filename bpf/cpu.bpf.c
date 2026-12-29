@@ -27,9 +27,6 @@ struct pid_stat_s {
     u32 _pad0;           // Alignment padding
     u64 delta_ns;        // On-CPU time
     u64 runq_latency_ns; // Runqueue wait time (wakeup to switch)
-    u64 cycles;
-    u64 instructions;
-    u64 cache_misses;
     u64 timestamp;
     u8 prev_state;       // Why switched out: 0=running, 1=sleep, 2=io
     u8 preempt;          // Was preempted?
@@ -58,6 +55,43 @@ struct {
     __uint(max_entries, 128);
 } cache_misses_reader SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
+    __type(key, u32);
+    __type(value, u32);
+    __uint(max_entries, 128);
+} branch_misses_reader SEC(".maps");
+
+// Per-process counter totals, per CPU, keyed by TGID. Counts accumulate
+// here rather than through rb, so a full ring cannot lose them. Not
+// preallocated: each entry holds a value per possible CPU, so a full map
+// would take max_entries times that at load, however few processes run.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, u32);
+    __type(value, struct pmu_acc);
+    __uint(max_entries, 16384);
+} pmu_acc_map SEC(".maps");
+
+// pmu_stats counts what the totals miss. A read error drops the CPU's
+// baseline; a gap is a slice charged to no one, with its enabled time when
+// the leader's is known; an insert failure is a slice whose process had no
+// room in pmu_acc_map.
+struct pmu_stats {
+    u64 read_errors;
+    u64 gaps;
+    u64 gap_enabled_ns;
+    u64 insert_failures;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, u32);
+    __type(value, struct pmu_stats);
+    __uint(max_entries, 1);
+} pmu_stats_map SEC(".maps");
+
 // Per-CPU counter baselines, one validity domain per CPU.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -84,7 +118,8 @@ struct {
     __uint(max_entries, 1);
 } rb_submitted SEC(".maps");
 
-// Config flag: enable hardware counters (set from userspace)
+// The events present in each CPU's perf group, bit i for event i in
+// pmu_delta.h's order; 0 means hardware counters are off. Set from userspace.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, u32);
@@ -94,12 +129,14 @@ struct {
 
 // read_counter reads one counter on this CPU into *val; *err is the
 // helper's result.
-static __always_inline void read_counter(void *reader_map, u32 cpu, long *err, u64 *val)
+static __always_inline void read_counter(void *reader_map, u32 cpu, long *err, struct pmu_read *val)
 {
     struct bpf_perf_event_value v = {};
 
     *err = bpf_perf_event_read_value(reader_map, cpu, &v, sizeof(v));
-    *val = v.counter;
+    val->counter = v.counter;
+    val->enabled = v.enabled;
+    val->running = v.running;
 }
 
 // System-wide mode: when true, profile all processes; when false, use PID filter
@@ -221,16 +258,35 @@ static __always_inline int on_switch(bool preempt, struct task_struct *prev, str
     u32 key = 0;
     u32 *hw_enabled = bpf_map_lookup_elem(&hw_counters_enabled, &key);
 
-    u64 hw[PMU_NR_EVENTS] = {};
-    if (hw_enabled && *hw_enabled) {
+    struct pmu_delta hw[PMU_NR_EVENTS] = {};
+    u32 mask = hw_enabled ? *hw_enabled : 0;
+    bool measured = false;
+    if (mask) {
         struct pmu_cpu_state *st = bpf_map_lookup_elem(&pmu_state, &key);
-        if (st) {
-            long err[PMU_NR_EVENTS];
-            u64 cur[PMU_NR_EVENTS];
-            read_counter(&cpu_cycles_reader, cpu, &err[0], &cur[0]);
-            read_counter(&cpu_instructions_reader, cpu, &err[1], &cur[1]);
-            read_counter(&cache_misses_reader, cpu, &err[2], &cur[2]);
-            pmu_advance(st, err, cur, hw);
+        struct pmu_stats *stats = bpf_map_lookup_elem(&pmu_stats_map, &key);
+        if (st && stats) {
+            long err[PMU_NR_EVENTS] = {};
+            struct pmu_read cur[PMU_NR_EVENTS] = {};
+            if (mask & 1)
+                read_counter(&cpu_cycles_reader, cpu, &err[0], &cur[0]);
+            if (mask & 2)
+                read_counter(&cpu_instructions_reader, cpu, &err[1], &cur[1]);
+            if (mask & 4)
+                read_counter(&cache_misses_reader, cpu, &err[2], &cur[2]);
+            if (mask & 8)
+                read_counter(&branch_misses_reader, cpu, &err[3], &cur[3]);
+            bool had_baseline = st->valid;
+            u64 prev_enabled = st->prev[0].enabled;
+            measured = pmu_advance(st, mask, err, cur, hw);
+            if (!st->valid) {
+                stats->read_errors++;
+                if (had_baseline)
+                    stats->gaps++;
+            } else if (had_baseline && !measured) {
+                stats->gaps++;
+                if (cur[0].enabled > prev_enabled)
+                    stats->gap_enabled_ns += cur[0].enabled - prev_enabled;
+            }
         }
     }
 
@@ -291,9 +347,6 @@ static __always_inline int on_switch(bool preempt, struct task_struct *prev, str
                     bpf_map_delete_elem(&pid_runq_latency, &prev_pid);
                 }
 
-                ps->cycles = hw[0];
-                ps->instructions = hw[1];
-                ps->cache_misses = hw[2];
                 ps->timestamp = now;
 
                 // Use pre-computed task state classification
@@ -305,6 +358,22 @@ static __always_inline int on_switch(bool preempt, struct task_struct *prev, str
                 u64 *submitted = bpf_map_lookup_elem(&rb_submitted, &key);
                 if (submitted)
                     *submitted += 1;
+            }
+
+            if (measured) {
+                struct pmu_acc *acc = bpf_map_lookup_elem(&pmu_acc_map, &tgid);
+                if (!acc) {
+                    struct pmu_acc zero = {};
+                    bpf_map_update_elem(&pmu_acc_map, &tgid, &zero, BPF_NOEXIST);
+                    acc = bpf_map_lookup_elem(&pmu_acc_map, &tgid);
+                }
+                if (acc) {
+                    pmu_accumulate(acc, mask, hw);
+                } else {
+                    struct pmu_stats *stats = bpf_map_lookup_elem(&pmu_stats_map, &key);
+                    if (stats)
+                        stats->insert_failures++;
+                }
             }
 
             // Track enqueue time for preempted tasks (for runqueue latency measurement)

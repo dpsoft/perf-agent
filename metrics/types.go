@@ -14,6 +14,11 @@ type MetricsSnapshot struct {
 	// Root, when set (follow mode), is the followed root: console output
 	// prints it first.
 	Root uint32
+
+	// Admitted is the hardware counters summed over every process the
+	// capture admitted, which under -a is every non-idle, non-kernel-thread
+	// process, not all CPU activity. Nil when hardware counters are off.
+	Admitted *PMUCounters
 }
 
 // ProcessMetrics holds all metrics for a single process.
@@ -24,6 +29,9 @@ type ProcessMetrics struct {
 	RunqueueStats    LatencyStats
 	ContextSwitches  ContextSwitchStats
 	HardwareCounters HardwareCounterStats
+	// PMU is the process's hardware counters, each measured or stated
+	// unavailable. Nil when hardware counters are off.
+	PMU *PMUCounters
 }
 
 // LatencyStats contains statistical summary of latency measurements.

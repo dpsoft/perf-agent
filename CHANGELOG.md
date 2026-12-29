@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `--pmu` counts branch misses, and prints branch misses per 1K
+  instructions.
+- `--pmu` opens the counters as one group per CPU, so IPC and misses per
+  1K instructions come from the same slices. When the kernel multiplexes
+  a counter, its line shows the count scaled to the whole time it was
+  enabled and the share of that time it ran.
+- `--pmu-output <file>.json` writes the counters as JSON: per process,
+  each event's status, count, estimate and coverage, the ratios, and what
+  was lost. See docs/output.md.
+
+### Changed
+- `--pmu` no longer prints 0 for a counter it could not measure. An event
+  the CPU cannot count prints `not available (<reason>)`, and the others
+  still count; before, one unsupported event turned all of them off. Lost
+  slices are reported on an `Incomplete:` line instead of being silently
+  dropped, and counts no longer travel through the ring buffer, so a full
+  ring cannot lose them.
+
 ### Fixed
 - `--pmu` no longer charges a process for hardware counts it did not run
   through. After a counter read failed, the next good read charged

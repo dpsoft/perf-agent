@@ -13,16 +13,35 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type pmudeltaPmuAcc struct {
+	_          structs.HostLayout
+	Raw        [4]uint64
+	Estimate   [4]uint64
+	Enabled    [4]uint64
+	Running    [4]uint64
+	Unmeasured [4]uint64
+}
+
 type pmudeltaPmuCpuState struct {
-	_     structs.HostLayout
-	Prev  [3]uint64
+	_    structs.HostLayout
+	Prev [4]struct {
+		_       structs.HostLayout
+		Counter uint64
+		Enabled uint64
+		Running uint64
+	}
 	Valid uint32
 	Pad   uint32
 }
 
 type pmudeltaPmuResult struct {
-	_        structs.HostLayout
-	Out      [3]uint64
+	_   structs.HostLayout
+	Out [4]struct {
+		_  structs.HostLayout
+		Dc uint64
+		De uint64
+		Dr uint64
+	}
 	Measured uint32
 	Pad      uint32
 }
@@ -31,9 +50,13 @@ type pmudeltaPmuResult struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	pmudeltaMapTestResult      = "test_result"
-	pmudeltaMapTestState       = "test_state"
-	pmudeltaProgPmuAdvanceStep = "pmu_advance_step"
+	pmudeltaMapTestAcc            = "test_acc"
+	pmudeltaMapTestMulDiv         = "test_mul_div"
+	pmudeltaMapTestResult         = "test_result"
+	pmudeltaMapTestState          = "test_state"
+	pmudeltaProgPmuAccumulateStep = "pmu_accumulate_step"
+	pmudeltaProgPmuAdvanceStep    = "pmu_advance_step"
+	pmudeltaProgPmuMulDivStep     = "pmu_mul_div_step"
 )
 
 // loadPmudelta returns the embedded CollectionSpec for pmudelta.
@@ -78,13 +101,17 @@ type pmudeltaSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type pmudeltaProgramSpecs struct {
-	PmuAdvanceStep *ebpf.ProgramSpec `ebpf:"pmu_advance_step"`
+	PmuAccumulateStep *ebpf.ProgramSpec `ebpf:"pmu_accumulate_step"`
+	PmuAdvanceStep    *ebpf.ProgramSpec `ebpf:"pmu_advance_step"`
+	PmuMulDivStep     *ebpf.ProgramSpec `ebpf:"pmu_mul_div_step"`
 }
 
 // pmudeltaMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type pmudeltaMapSpecs struct {
+	TestAcc    *ebpf.MapSpec `ebpf:"test_acc"`
+	TestMulDiv *ebpf.MapSpec `ebpf:"test_mul_div"`
 	TestResult *ebpf.MapSpec `ebpf:"test_result"`
 	TestState  *ebpf.MapSpec `ebpf:"test_state"`
 }
@@ -115,12 +142,16 @@ func (o *pmudeltaObjects) Close() error {
 //
 // It can be passed to loadPmudeltaObjects or ebpf.CollectionSpec.LoadAndAssign.
 type pmudeltaMaps struct {
+	TestAcc    *ebpf.Map `ebpf:"test_acc"`
+	TestMulDiv *ebpf.Map `ebpf:"test_mul_div"`
 	TestResult *ebpf.Map `ebpf:"test_result"`
 	TestState  *ebpf.Map `ebpf:"test_state"`
 }
 
 func (m *pmudeltaMaps) Close() error {
 	return _PmudeltaClose(
+		m.TestAcc,
+		m.TestMulDiv,
 		m.TestResult,
 		m.TestState,
 	)
@@ -136,12 +167,16 @@ type pmudeltaVariables struct {
 //
 // It can be passed to loadPmudeltaObjects or ebpf.CollectionSpec.LoadAndAssign.
 type pmudeltaPrograms struct {
-	PmuAdvanceStep *ebpf.Program `ebpf:"pmu_advance_step"`
+	PmuAccumulateStep *ebpf.Program `ebpf:"pmu_accumulate_step"`
+	PmuAdvanceStep    *ebpf.Program `ebpf:"pmu_advance_step"`
+	PmuMulDivStep     *ebpf.Program `ebpf:"pmu_mul_div_step"`
 }
 
 func (p *pmudeltaPrograms) Close() error {
 	return _PmudeltaClose(
+		p.PmuAccumulateStep,
 		p.PmuAdvanceStep,
+		p.PmuMulDivStep,
 	)
 }
 

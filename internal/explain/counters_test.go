@@ -75,7 +75,7 @@ func TestProcessClaimFailures(t *testing.T) {
 			continue
 		}
 		f := r.Failures[0]
-		if !strings.Contains(f.Message, c.in) && !(f.Engine != nil && f.Engine.Value == c.in) {
+		if !strings.Contains(f.Message, c.in) && (f.Engine == nil || f.Engine.Value != c.in) {
 			t.Errorf("%s: %+v does not say %q", c.name, f, c.in)
 		}
 		if f.Engine != nil && f.Engine.Scope == ScopeProcess && (f.Engine.Process == nil || *f.Engine.Process != 7) {

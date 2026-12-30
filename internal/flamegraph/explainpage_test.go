@@ -941,3 +941,31 @@ func TestShownClaimNamesTheUnitsItShows(t *testing.T) {
 		assert.Equal(t, tc.units, units, tc.text)
 	}
 }
+
+// A counter claim is about a process, never a node: its title and its
+// rejected row name the process.
+func TestExplainedPageNamesTheProcessOfACounterClaim(t *testing.T) {
+	v := exView(t, pmfixture.CPUBasic(), nil)
+	main := exNode(t, v, "main")
+	counters := explain.Counters{7: {profilemodel.MetricIPC: profilemodel.RateFact(profilemodel.MetricIPC, 2500, 1000)}}
+	r := explain.CheckWithCounters(v, counters, "", []explain.Explanation{{
+		Node: string(main),
+		Claims: []explain.Claim{{ID: "c1", Metric: "ipc", Scope: "process", Process: new(uint32(7)),
+			Unit: "instructions/cycle", Value: lit("2.5")}},
+		Prose: "IPC was {c1}.",
+	}}, explain.DefaultLimits())
+	require.True(t, r.OK, "check failed: %+v", r.Failures)
+	opts := exOpts()
+	opts.Rejected = []explain.RejectedAttempt{{Attempt: "a1", Failures: []explain.Failure{
+		failure(explain.CodeValueMismatch, "c1", "", "2.6", &explain.EngineValue{Metric: "ipc", Scope: "process", Process: new(uint32(9)),
+			Unit: "instructions/cycle", Value: "0.500", Rounding: "0.001 ratio", Status: "ok"}),
+	}}}
+	got := exPage(t, v, r, opts)
+	title := regexp.MustCompile(`<span class="claim" title="([^"]*)">`).FindStringSubmatch(got)
+	require.Len(t, title, 2)
+	assert.True(t, strings.HasPrefix(html.UnescapeString(title[1]), "ipc of process 7: "), title[1])
+	sec := got[strings.Index(got, "<h5>Rejected at render"):]
+	sec = sec[:strings.Index(sec, "</section>")]
+	assert.Contains(t, sec, "process 9")
+	assert.NotContains(t, sec, "node ")
+}

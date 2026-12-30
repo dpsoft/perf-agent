@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--pmu-output <file>.json` writes the counters as JSON: per process,
   each event's status, count, estimate and coverage, the ratios, and what
   was lost. See docs/output.md.
+- `perf-agent-mcp`: `capture` takes `pmu` among its `modes`, and the new
+  `counters` tool reads a capture's hardware counters (IPC, cycles,
+  instructions, cache and branch misses per process). An agent can quote
+  them as claims at scope `process`, checked like profile figures; an
+  unavailable or incomplete figure cannot be claimed. See docs/mcp.md.
 
 ### Changed
 - `--pmu` no longer prints 0 for a counter it could not measure. An event

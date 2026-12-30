@@ -235,7 +235,8 @@ func (s *Server) checkCall(tool checkingTool, a explainCall) (checked, error) {
 	}
 	notices = append(notices, decoded...)
 
-	r := explain.Check(v, exps, s.lim.Explain)
+	counters, why := s.countersFor(e)
+	r := explain.CheckWithCounters(v, counters, why, exps, s.lim.Explain)
 	if r.OK {
 		notices = append(notices, unitNotices(r)...)
 		return checked{e: e, v: v, r: r, notices: notices, notes: notes}, nil

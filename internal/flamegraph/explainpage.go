@@ -1056,13 +1056,26 @@ func titleSegments(opts ExplainedPageOptions) []exSegment {
 	return out
 }
 
-// claimTitle names what a claim's figure is about: the metric, the node by
-// name and ID (or the whole view), the exact value and its rounding.
-func (b *explainedBuilder) claimTitle(c explain.CheckedClaim) string {
-	subject := "the whole view"
-	if c.Scope != explain.ScopeView {
-		subject = b.nodeName(c.Node)
+// subject is what a claim at scope is about: the whole view, a process by
+// its ID, or a node by name and ID.
+func (b *explainedBuilder) subject(scope string, node profilemodel.NodeID, process *uint32) string {
+	switch scope {
+	case explain.ScopeView:
+		return "the whole view"
+	case explain.ScopeProcess:
+		if process == nil {
+			return "a process"
+		}
+		return fmt.Sprintf("process %d", *process)
 	}
+	return b.nodeName(node)
+}
+
+// claimTitle names what a claim's figure is about: the metric, the node by
+// name and ID (or the whole view, or the process), the exact value and its
+// rounding.
+func (b *explainedBuilder) claimTitle(c explain.CheckedClaim) string {
+	subject := b.subject(c.Scope, c.Node, c.Process)
 	switch {
 	case c.Module == nil:
 	case *c.Module == "":
@@ -1203,10 +1216,7 @@ func (b *explainedBuilder) rejected() (rows []exRejected, claimsPill, limitsPill
 				row.Kind, row.Label, row.Agent = "claim", "claim "+f.Claim, f.Agent
 				if e := f.Engine; e != nil {
 					row.Metric, row.Engine = e.Metric, displayEngine(*e)
-					row.Node = "the whole view"
-					if e.Scope != explain.ScopeView {
-						row.Node = b.nodeName(e.Node)
-					}
+					row.Node = b.subject(e.Scope, e.Node, e.Process)
 				}
 			case f.Code == explain.CodeLimitExceeded:
 				limits++

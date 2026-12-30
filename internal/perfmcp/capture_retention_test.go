@@ -186,11 +186,12 @@ func TestRetentionKeepsTheNewestThatRemain(t *testing.T) {
 }
 
 func TestRetentionByStoredBytes(t *testing.T) {
-	const reserve = 8 << 10
+	const reserve = 10 << 10
 	setup := func(t *testing.T) (*Server, *captureDir, map[string]int64) {
 		s, d, _, _ := retentionServer(t, 100)
-		// The largest capture writes three profiles and an executions log.
-		s.lim.Capture.MaxProfileBytes, s.lim.Capture.MaxExeclogBytes = reserve/4, reserve/4
+		// The largest capture writes three profiles, an executions log and
+		// counters, here bounded by the profiles' bound.
+		s.lim.Capture.MaxProfileBytes, s.lim.Capture.MaxExeclogBytes = reserve/5, reserve/5
 		// Series old was written least recently; its first capture is kept.
 		commitAged(t, s, d, aged{series: "old", label: "base", keep: true, age: 9 * time.Hour})
 		commitAged(t, s, d, aged{series: "old", age: 3 * time.Hour})

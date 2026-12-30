@@ -131,11 +131,14 @@ func (s *Server) capturePath(series, name string) string {
 	return filepath.ToSlash(filepath.Join(s.capturesRel(), series, name))
 }
 
-// modesOf are m's modes, in canonical order.
+// modesOf are m's profile modes, in canonical order: the ones with a
+// profile to open. pmu's counters are read by the counters tool instead.
 func modesOf(m manifest) []capture.Mode {
 	var modes []capture.Mode
 	for _, x := range m.Settings.Modes {
-		modes = append(modes, capture.Mode(x))
+		if capture.IsProfileMode(capture.Mode(x)) {
+			modes = append(modes, capture.Mode(x))
+		}
 	}
 	return capture.Settings{Modes: modes}.Canonical().Modes
 }

@@ -24,11 +24,13 @@ const (
 	// HugeFileThenHang gives its first output a 256 MiB size right after
 	// readiness, then ignores SIGINT and never exits until killed.
 	HugeFileThenHang Mode = "huge-file-then-hang"
+	// PMUUnavailable writes the counters of a host with no PMU.
+	PMUUnavailable Mode = "pmu-unavailable"
 )
 
 // All lists every mode; the fake refuses a mode that is not here.
 var All = []Mode{Normal, NeverReady, IgnoreSIGINT, Exit1Stderr, Exit2, Exit127Loader, NoFile,
-	HugeFile, SymlinkOutput, HardlinkOutput, SpamStdout, ForkGrandchild, HangAfterSIGINT, NoGPUSamples, HugeFileThenHang}
+	HugeFile, SymlinkOutput, HardlinkOutput, SpamStdout, ForkGrandchild, HangAfterSIGINT, NoGPUSamples, HugeFileThenHang, PMUUnavailable}
 
 // File is fake-mode.json, which sits beside the fake executable because the
 // fake runs with a scrubbed environment.
@@ -50,12 +52,14 @@ type Record struct {
 
 // Names inside fixtures/, beside the fake.
 const (
-	FixtureCPU          = "cpu.pb.gz"
-	FixtureOffCPU       = "offcpu.pb.gz"
-	FixtureGPU          = "gpu.pb.gz"
-	FixtureExeclog      = "gpu.execlog"
-	FixtureGPUEmpty     = "gpu-empty.pb.gz"
-	FixtureExeclogEmpty = "gpu-empty.execlog"
+	FixtureCPU            = "cpu.pb.gz"
+	FixtureOffCPU         = "offcpu.pb.gz"
+	FixtureGPU            = "gpu.pb.gz"
+	FixtureExeclog        = "gpu.execlog"
+	FixtureGPUEmpty       = "gpu-empty.pb.gz"
+	FixtureExeclogEmpty   = "gpu-empty.execlog"
+	FixturePMU            = "pmu.json"
+	FixturePMUUnavailable = "pmu-unavailable.json"
 )
 
 // GrandchildArg makes the fake binary act as the long-lived grandchild.

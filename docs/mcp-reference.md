@@ -13,7 +13,7 @@ A capture failure is an `isError` result holding one JSON object: `code`, `messa
 | `incomparable` | no | A setting differs from the `compare_with` baseline; names it and both values |
 | `unknown_baseline` | no | No usable baseline with that id in the series: none, a failed or interrupted one, one whose files no longer verify, or settings this server cannot read; lists the series' last ok ids |
 | `busy` | yes | Another capture holds the slot or the captures lock; names the holder. `retry_after` is at most 5s |
-| `unknown_capture` | no | No job or manifest with that id (a capture still being written answers `in_progress`) |
+| `unknown_capture` | no | No job or manifest with that id (a capture still being written answers `in_progress`); for `counters`, also counters that no longer match the manifest |
 | `target_changed` | yes | The target's credentials, dumpable flag, capabilities or start time changed during the capture; it was discarded |
 | `owner_mismatch` | no | The capture directory belongs to another kind of server |
 | `budget` | yes | `Capture.WindowCaptures` or `Capture.WindowDuration` is used up; `retry_after` is when the window frees, rounded up to whole seconds |
@@ -30,7 +30,7 @@ A capture failure is an `isError` result holding one JSON object: `code`, `messa
 | `binary_changed` | no | perf-agent changed since start-up; restart the server |
 | `start_timeout` | yes | perf-agent was not ready within `Capture.StartTimeout` |
 | `finish_timeout` | yes | perf-agent did not finish within `Capture.FinishTimeout` |
-| `too_large` | no | A file passed `Capture.MaxProfileBytes` or `Capture.MaxExeclogBytes` while written; capture shorter or at a lower rate |
+| `too_large` | no | A file passed `Capture.MaxProfileBytes`, `Capture.MaxExeclogBytes` or the counters bound (4 MiB, or `Capture.MaxProfileBytes` when lower) while written; capture shorter or at a lower rate |
 | `no_output` | yes; no when the target's exit stopped the capture | perf-agent recorded no sample of the target; `next` says what to change (add `offcpu`, give it work, or capture its new pid) |
 | `stuck_child` | no | Processes survived `Capture.StopGrace`; `survivors` lists their PID, comm, start time and state. Do not retry; look at them |
 | `closing` | no | The server is shutting down and starts no capture; start a new one |

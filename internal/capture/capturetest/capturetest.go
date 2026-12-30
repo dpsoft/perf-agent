@@ -163,6 +163,9 @@ const (
 	// FakeNoGPUSamples writes a valid profile with zero GPU samples and an
 	// execution log consistent with it.
 	FakeNoGPUSamples = fakemode.NoGPUSamples
+	// FakePMUUnavailable writes counters with every event unavailable, as
+	// on a host with no PMU.
+	FakePMUUnavailable = fakemode.PMUUnavailable
 	// FakeHugeFileThenHang gives its first output a 256 MiB size right
 	// after readiness, then hangs, SIGINT ignored, until killed: a size
 	// limit can only end it by a kill.
@@ -215,6 +218,8 @@ func FakePerfAgent(tb testing.TB, o FakeOptions) string {
 		pmfixture.Sample{Frames: []pmfixture.Frame{pmfixture.Fn("main"), pmfixture.Fn("wait")}, Value: 1000}))
 	write(filepath.Join(fixtures, fakemode.FixtureGPU), pmfixture.GPUBasic())
 	write(filepath.Join(fixtures, fakemode.FixtureExeclog), pmfixture.GPUBasicExeclog(tb))
+	write(filepath.Join(fixtures, fakemode.FixturePMU), pmfixture.PMUBasic(tb))
+	write(filepath.Join(fixtures, fakemode.FixturePMUUnavailable), pmfixture.PMUUnavailable(tb))
 	empty := pmfixture.Build("gpu", "nanoseconds", []string{"perf-agent.capture_id=cap-1"})
 	write(filepath.Join(fixtures, fakemode.FixtureGPUEmpty), empty)
 	write(filepath.Join(fixtures, fakemode.FixtureExeclogEmpty), pmfixture.Execlog(tb, empty,

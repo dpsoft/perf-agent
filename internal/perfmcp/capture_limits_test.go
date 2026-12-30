@@ -105,7 +105,7 @@ func TestCaptureLimitsCeilings(t *testing.T) {
 			StopGrace: 30 * time.Second, WindowDuration: 5 * time.Minute,
 			MaxSampleRate: 10000, KeepPerSeries: 1, MaxKeptPerSeries: 1, CompareRows: defaultMaxDiffRows,
 			MaxJobs: 1, MaxJobBytes: 1, WindowCaptures: 1, MaxOutputTail: 64 << 10,
-			MaxProfileBytes: 1, MaxExeclogBytes: 1, MaxStoredBytes: 4 + storeHeadroom, MinFreeBytes: 1,
+			MaxProfileBytes: 1, MaxExeclogBytes: 1, MaxStoredBytes: 5 + storeHeadroom, MinFreeBytes: 1,
 		}
 	})
 	cfg := testConfig(t)
@@ -330,8 +330,8 @@ func TestCaptureLimitsCrossFieldChecks(t *testing.T) {
 		// The capture directory's own small files need room beside the
 		// largest capture: three profiles and an executions log.
 		{"store of exactly one capture", func(l *Limits) {
-			l.Capture.MaxStoredBytes = 3*l.Capture.MaxProfileBytes + l.Capture.MaxExeclogBytes
-		}, []string{"Capture.MaxStoredBytes", "3 × Capture.MaxProfileBytes + Capture.MaxExeclogBytes + 1 MiB"}},
+			l.Capture.MaxStoredBytes = 3*l.Capture.MaxProfileBytes + l.Capture.MaxExeclogBytes + capture.CountersBound(l.Capture.MaxProfileBytes)
+		}, []string{"Capture.MaxStoredBytes", "3 × Capture.MaxProfileBytes + Capture.MaxExeclogBytes + the counters bound + 1 MiB"}},
 		{"store of one cpu capture", func(l *Limits) {
 			l.Capture.MaxStoredBytes = l.Capture.MaxProfileBytes + l.Capture.MaxExeclogBytes + storeHeadroom
 		}, []string{"Capture.MaxStoredBytes"}},
@@ -376,7 +376,7 @@ func TestCaptureLimitsDefaultStoreHoldsTheLargestCapture(t *testing.T) {
 	cfg.Limits = Limits{Model: model, MaxMessageBytes: 1 << 20, MaxResponseBytes: 1 << 20, MaxOpenHandles: 4}
 	s := must(New(cfg))(t)
 	defer func() { _ = s.Close() }()
-	if got, want := s.lim.Capture.MaxStoredBytes, int64(3*4<<30+1<<30+storeHeadroom); got != want {
+	if got, want := s.lim.Capture.MaxStoredBytes, int64(3*4<<30+1<<30+capture.MaxCountersBytes+storeHeadroom); got != want {
 		t.Errorf("MaxStoredBytes %d, want %d", got, want)
 	}
 	// Under the default it stays 4 GiB.
@@ -464,12 +464,14 @@ func TestCaptureNeed(t *testing.T) {
 		{[]capture.Mode{capture.ModeCPU, capture.ModeOffCPU, capture.ModeGPU}, 33},
 		{[]capture.Mode{capture.ModeCPU, capture.ModeCPU}, 10},
 		{[]capture.Mode{capture.ModeGPU, capture.ModeGPU}, 13},
+		{[]capture.Mode{capture.ModePMU}, 10},
+		{[]capture.Mode{capture.ModeCPU, capture.ModePMU}, 20},
 	} {
 		if got := c.captureNeed(tc.modes); got != tc.want {
 			t.Errorf("captureNeed(%v) = %d, want %d", tc.modes, got, tc.want)
 		}
 	}
-	if got := c.largestCapture(); got != 33 {
+	if got := c.largestCapture(); got != 43 {
 		t.Errorf("largestCapture = %d", got)
 	}
 }

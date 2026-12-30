@@ -19,7 +19,7 @@ import (
 
 // captureToolNames are the capture tools, in the order tools/list shows
 // them.
-var captureToolNames = []string{"capture", "capture_wait", "capture_cancel", "capture_list"}
+var captureToolNames = []string{"capture", "capture_wait", "capture_cancel", "capture_list", "counters"}
 
 // The capture tools' fixed values (§4.0, §9.1): capture_wait's timeout,
 // how often it reports progress, how long capture_list waits for the
@@ -40,11 +40,11 @@ const (
 	statusLoading = "loading"
 )
 
-// captureTools are the four capture tools. They run without the engine:
-// capture only admits a job, capture_wait and capture_list read the
-// registry and the disk, and capture_cancel is a control message.
+// captureTools are the capture tools. They run without the engine:
+// capture only admits a job, capture_wait, capture_list and counters read
+// the registry and the disk, and capture_cancel is a control message.
 func (s *Server) captureTools() []mcpstdio.Tool {
-	return []mcpstdio.Tool{s.captureTool(), s.captureWaitTool(), s.captureCancelTool(), s.captureListTool()}
+	return []mcpstdio.Tool{s.captureTool(), s.captureWaitTool(), s.captureCancelTool(), s.captureListTool(), s.countersTool()}
 }
 
 // captureDescription is d, after the reason capture is off when it is.
@@ -122,7 +122,7 @@ func (s *Server) captureTool() mcpstdio.Tool {
     "pid": {"type": "integer", "minimum": 1, "maximum": %d, "description": "A running process of yours to profile. Exactly one of pid and command."},
     "command": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "A program to launch and profile: command[0] is an absolute path or a bare name looked up in PATH (never ./x), the rest its arguments. No shell. Exactly one of pid and command."},
     "cwd": {"type": "string", "description": "The command's directory, inside a --source root or the profiles root; a relative cwd is relative to the profiles root. Default: the first --source root, else the profiles root."},
-    "modes": {"type": "array", "items": {"enum": ["cpu", "offcpu", "gpu"]}, "uniqueItems": true, "minItems": 1, "description": "What to profile; default [\"cpu\"]. gpu needs --gpu-shim."},
+    "modes": {"type": "array", "items": {"enum": ["cpu", "offcpu", "gpu", "pmu"]}, "uniqueItems": true, "minItems": 1, "description": "What to profile; default [\"cpu\"]. gpu needs --gpu-shim. pmu records hardware counters (cycles, instructions, cache and branch misses), read with counters."},
     "duration": {"type": "string", "description": "A Go duration from 1s to %v; default 10s."},
     "sample_rate": {"type": "integer", "minimum": 1, "maximum": %d, "description": "Samples per second; default 99."},
     "kernel_stacks": {"type": "boolean", "description": "Also sample kernel stacks; needs cap_syslog on perf-agent. Default false."},
@@ -329,9 +329,9 @@ func checkTarget(a captureArgs) *capture.Error {
 }
 
 // checkModes checks modes: known, distinct and at least one; gpu needs
-// this server's CUPTI adapter.
+// this server's CUPTI adapter. pmu, the hardware counters, may come alone.
 func (s *Server) checkModes(modes []string) ([]capture.Mode, *capture.Error) {
-	const next = "pass one or more of cpu, offcpu, gpu, each once"
+	const next = "pass one or more of cpu, offcpu, gpu, pmu, each once"
 	if len(modes) == 0 {
 		return nil, invalidArgument(next, "modes is empty")
 	}
@@ -339,8 +339,8 @@ func (s *Server) checkModes(modes []string) ([]capture.Mode, *capture.Error) {
 	for _, m := range modes {
 		mode := capture.Mode(m)
 		switch {
-		case mode != capture.ModeCPU && mode != capture.ModeOffCPU && mode != capture.ModeGPU:
-			return nil, invalidArgument(next, "modes holds %q, which is not cpu, offcpu or gpu", echo(m))
+		case mode != capture.ModeCPU && mode != capture.ModeOffCPU && mode != capture.ModeGPU && mode != capture.ModePMU:
+			return nil, invalidArgument(next, "modes holds %q, which is not cpu, offcpu, gpu or pmu", echo(m))
 		case slices.Contains(out, mode):
 			return nil, invalidArgument(next, "modes lists %s twice", m)
 		}

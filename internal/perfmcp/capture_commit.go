@@ -736,8 +736,11 @@ func (t *captureTxn) validateOne(out, final string) (fileIdentity, error) {
 	defer func() { _ = f.Close() }()
 	st, _ := statOf(fi)
 	limit := t.s.lim.Capture.MaxProfileBytes
-	if out == capture.ExeclogFile {
+	switch out {
+	case capture.ExeclogFile:
 		limit = t.s.lim.Capture.MaxExeclogBytes
+	case capture.PMUFile:
+		limit = capture.CountersBound(t.s.lim.Capture.MaxProfileBytes)
 	}
 	switch {
 	case st.nlink != 1:

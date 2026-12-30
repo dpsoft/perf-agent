@@ -84,7 +84,7 @@ func run() int {
 	if *pid == 0 {
 		log.Fatal("Either --pid or -a/--all is required")
 	}
-	if !*bools["profile"] && !*bools["offcpu"] && !*bools["gpu"] {
+	if !*bools["profile"] && !*bools["offcpu"] && !*bools["gpu"] && !*bools["pmu"] {
 		log.Fatal("At least one of --profile, --offcpu, --gpu, or --pmu must be specified")
 	}
 	if *bools["gpu"] && *vals["gpu-shim"] == "" {
@@ -197,9 +197,13 @@ func writeOutputs(mode fakemode.Mode, dir string, vals map[string]*string, bools
 		{"offcpu", "offcpu-output", fakemode.FixtureOffCPU},
 		{"gpu", "gpu-output", fakemode.FixtureGPU},
 		{"gpu", "gpu-executions-output", fakemode.FixtureExeclog},
+		{"pmu", "pmu-output", fakemode.FixturePMU},
 	}
 	if mode == fakemode.NoGPUSamples {
 		outs[2].fixture, outs[3].fixture = fakemode.FixtureGPUEmpty, fakemode.FixtureExeclogEmpty
+	}
+	if mode == fakemode.PMUUnavailable {
+		outs[4].fixture = fakemode.FixturePMUUnavailable
 	}
 	written := 0
 	for _, o := range outs {

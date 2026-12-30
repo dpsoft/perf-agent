@@ -1033,8 +1033,8 @@ func (r *Run) poll() {
 }
 
 // sizes is too_large for any regular file in staging over its limit: the
-// execution log's is MaxExeclogBytes, every other file's, an unexpected
-// one's included, MaxProfileBytes.
+// execution log's is MaxExeclogBytes, the counters' MaxCountersBytes,
+// every other file's, an unexpected one's included, MaxProfileBytes.
 func (r *Run) sizes() *Error {
 	dir, err := r.spec.Staging.Open(".")
 	if err != nil {
@@ -1048,13 +1048,16 @@ func (r *Run) sizes() *Error {
 		if err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		limit, which := r.b.MaxProfileBytes, "MaxProfileBytes"
-		if name == ExeclogFile {
-			limit, which = r.b.MaxExeclogBytes, "MaxExeclogBytes"
+		limit, which := r.b.MaxProfileBytes, "Capture.MaxProfileBytes"
+		switch name {
+		case ExeclogFile:
+			limit, which = r.b.MaxExeclogBytes, "Capture.MaxExeclogBytes"
+		case PMUFile:
+			limit, which = CountersBound(r.b.MaxProfileBytes), "the counters bound"
 		}
 		if fi.Size() > limit {
 			return Errorf(CodeTooLarge, "capture for less time, or at a lower sample rate",
-				"%s grew to %d bytes, over Capture.%s=%d", name, fi.Size(), which, limit)
+				"%s grew to %d bytes, over %s=%d", name, fi.Size(), which, limit)
 		}
 	}
 	return nil
@@ -1258,9 +1261,14 @@ func (r *Run) exitError(stderr string) *Error {
 		return withTail(e)
 	}
 	for _, m := range r.spec.Settings.Canonical().Modes {
-		names := []string{OutputFile(m)}
-		if m == ModeGPU {
-			names = append(names, ExeclogFile)
+		var names []string
+		switch m {
+		case ModeCPU, ModeOffCPU:
+			names = []string{OutputFile(m)}
+		case ModeGPU:
+			names = []string{OutputFile(m), ExeclogFile}
+		case ModePMU:
+			names = []string{PMUFile}
 		}
 		for _, name := range names {
 			if fi, err := r.spec.Staging.Lstat(name); err != nil || fi.Size() == 0 {
@@ -1276,7 +1284,11 @@ func (r *Run) exitError(stderr string) *Error {
 // stopped is not retryable, as the same target ends the same way; one
 // that ran its course says what the target did not do.
 func (r *Run) noOutput(m Mode, name string) *Error {
-	e := Errorf(CodeNoOutput, "", "perf-agent exited 0 but wrote no %s profile (%s)", m, name)
+	what := "profile"
+	if m == ModePMU {
+		what = "counters"
+	}
+	e := Errorf(CodeNoOutput, "", "perf-agent exited 0 but wrote no %s %s (%s)", m, what, name)
 	switch r.o.StoppedBy {
 	case StoppedByCommandExit:
 		e.Retryable = false
@@ -1296,6 +1308,8 @@ func (r *Run) noOutput(m Mode, name string) *Error {
 			e.Next = "the target did not run on CPU during the capture: add offcpu, give it work" + other
 		case ModeOffCPU:
 			e.Next = "the target did not block off CPU during the capture: give it work" + other
+		case ModePMU:
+			e.Next = "perf-agent writes its counters even when the host has no PMU, so this is a fault: capture again"
 		default:
 			e.Next = "the target ran no GPU work perf-agent recorded during the capture: give it GPU work, or capture again"
 		}

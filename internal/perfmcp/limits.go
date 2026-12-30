@@ -451,21 +451,30 @@ func (c CaptureLimits) validate(l Limits) error {
 const storeHeadroom = 1 << 20
 
 // largestCaptureText names largestCapture in messages.
-const largestCaptureText = "3 × Capture.MaxProfileBytes + Capture.MaxExeclogBytes"
+const largestCaptureText = "3 × Capture.MaxProfileBytes + Capture.MaxExeclogBytes + the counters bound"
 
-// largestCapture is the most a capture may write: a profile of each mode
-// and an executions log.
+// largestCapture is the most a capture may write: a profile of each
+// profile mode, an executions log and the counters.
 func (c CaptureLimits) largestCapture() int64 {
-	return c.captureNeed([]capture.Mode{capture.ModeCPU, capture.ModeOffCPU, capture.ModeGPU})
+	return c.captureNeed([]capture.Mode{capture.ModeCPU, capture.ModeOffCPU, capture.ModeGPU, capture.ModePMU})
 }
 
 // captureNeed is the most a capture of modes may write: a profile per
-// distinct mode, and an executions log with gpu.
+// distinct profile mode, an executions log with gpu, and the counters
+// with pmu.
 func (c CaptureLimits) captureNeed(modes []capture.Mode) int64 {
 	modes = slices.Compact(slices.Sorted(slices.Values(modes)))
-	need := c.MaxProfileBytes * int64(len(modes))
+	var need int64
+	for _, m := range modes {
+		if capture.IsProfileMode(m) {
+			need += c.MaxProfileBytes
+		}
+	}
 	if slices.Contains(modes, capture.ModeGPU) {
 		need += c.MaxExeclogBytes
+	}
+	if slices.Contains(modes, capture.ModePMU) {
+		need += capture.CountersBound(c.MaxProfileBytes)
 	}
 	return need
 }

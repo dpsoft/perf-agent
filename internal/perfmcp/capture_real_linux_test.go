@@ -2,9 +2,11 @@ package perfmcp
 
 import (
 	"cmp"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -59,6 +61,7 @@ func realServer(t *testing.T, o realOpts) (*jobEnv, *testClient) {
 		t.Fatalf("%s lacks cap_syslog, so kernel frames would come out unsymbolized: %s", perfAgentBinEnv, capture.SetcapLine)
 	}
 	cfg := testConfig(t)
+	cfg.OutputDir = t.TempDir()
 	cfg.Capture = CaptureConfig{PerfAgent: bin, GPUShim: o.gpuShim}
 	s, err := New(cfg)
 	if err != nil {
@@ -132,6 +135,82 @@ func TestRealCapture(t *testing.T) {
 	logRows(t, "top", rows)
 	if !rowNamed(rows, "main.spin") {
 		t.Fatal("no top row is the workload's main.spin")
+	}
+}
+
+// A real capture with counters, as an agent runs one: capture cpu and
+// pmu, read counters, and quote the IPC they show. Where the host counts
+// it, the claim at the shown rounding passes and another value fails;
+// where it does not, counters say why and the claim is refused.
+func TestRealCounters(t *testing.T) {
+	_, c := realServer(t, realOpts{})
+	r, _ := waitResult(t, c, startCapture(t, c, map[string]any{
+		"command": []any{capturetest.Workload(t), "busy", "5s"}, "duration": "2s", "modes": []string{"cpu", "pmu"},
+	}))
+	if r.Derived != derivedReady {
+		t.Fatalf("capture %+v, derived %q (%s)", r.Capture, r.Derived, r.DeriveError)
+	}
+	var a struct {
+		Processes []struct {
+			PID    uint32 `json:"pid"`
+			Comm   string `json:"comm"`
+			Status string `json:"status"`
+			Events map[string]struct {
+				Status   string   `json:"status"`
+				Raw      *uint64  `json:"raw"`
+				Coverage *float64 `json:"coverage"`
+				Reason   string   `json:"reason"`
+			} `json:"events"`
+			Ratios map[string]struct {
+				Status string  `json:"status"`
+				Value  float64 `json:"value"`
+			} `json:"ratios"`
+		} `json:"processes"`
+	}
+	text := c.callOK("counters", map[string]any{"capture": r.Capture.Capture}, &a)
+	t.Logf("counters: %s", text)
+	if len(a.Processes) == 0 {
+		t.Fatal("no process in the counters")
+	}
+	p := a.Processes[0]
+	o := profileOf(t, r, capture.ModeCPU)
+	var top struct {
+		Rows []struct {
+			Node string `json:"node"`
+		} `json:"rows"`
+	}
+	c.callOK("top", map[string]any{"handle": o.Handle, "view": o.DefaultView, "rows": "nodes", "limit": 1}, &top)
+	if len(top.Rows) == 0 {
+		t.Fatal("the profile has no node")
+	}
+	claim := func(value string, out string) renderOut {
+		text, _ := c.call("render_flamegraph", map[string]any{"handle": o.Handle, "view": o.DefaultView, "out": out,
+			"explanations": []any{map[string]any{"node": top.Rows[0].Node, "prose": "IPC was {c1}", "claims": []any{map[string]any{
+				"id": "c1", "metric": "ipc", "scope": "process", "process": p.PID, "unit": "instructions/cycle", "value": json.RawMessage(value)}}}}})
+		var ro renderOut
+		if err := json.Unmarshal([]byte(text), &ro); err != nil {
+			t.Fatalf("decode %s: %v", text, err)
+		}
+		return ro
+	}
+	ipc, ok := p.Ratios["ipc"]
+	if !ok || ipc.Status != "ok" {
+		for name, e := range p.Events {
+			if e.Status == "unavailable" && e.Reason == "" {
+				t.Errorf("%s unavailable with no reason", name)
+			}
+		}
+		if ro := claim("1", "a.html"); len(ro.Failures) != 1 || ro.Failures[0].Code != "unavailable_fact" {
+			t.Errorf("a claim on an IPC that is not ok: %+v", ro)
+		}
+		t.Skipf("this host gives no complete IPC (%+v); the refusal was checked", p)
+	}
+	shown := strconv.FormatFloat(ipc.Value, 'f', 3, 64)
+	if ro := claim(shown, "b.html"); len(ro.Failures) != 0 {
+		t.Errorf("IPC %s as counters show it: %+v", shown, ro)
+	}
+	if ro := claim(strconv.FormatFloat(ipc.Value+0.5, 'f', 3, 64), "c.html"); len(ro.Failures) != 1 || ro.Failures[0].Code != "value_mismatch" {
+		t.Errorf("a wrong IPC: %+v", ro)
 	}
 }
 

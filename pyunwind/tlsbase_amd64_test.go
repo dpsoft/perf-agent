@@ -230,22 +230,17 @@ func TestPtracingOurOwnChildsLeaderCorruptsCmdWait(t *testing.T) {
 // The stop must be seen without sleeping through it.
 //
 // PTRACE_INTERRUPT on a runnable thread lands in tens of microseconds, but the
-// loop used to sleep a flat millisecond between looks, so a miss on the first
-// non-blocking Wait4 cost 1ms. Measured over 20 idle interpreters: median
-// 1.088ms with the sleep, 26us without it. That millisecond is paid per
-// enrolled process, and it is time the TARGET spends frozen -- which is what
-// makes it worth removing rather than tolerating (#194).
+// loop used to sleep a flat millisecond on its first miss, and that
+// millisecond is time the TARGET spends frozen, paid per enrolled process.
 //
-// Asserted on the BEST of several attempts, not on one.
-//
-// A single attempt is a flaky test and was observed failing roughly one run in
-// twenty on an otherwise idle machine: the stop is normally 25-130us but a
-// scheduling outlier reaches ~450us, and a contended CI runner will do worse.
-// The minimum is the right statistic and still proves the point, because the
-// old implementation could not produce a fast best case -- one sleep was its
-// floor, so EVERY attempt cost >=1ms. A revert therefore fails this no matter
-// how many attempts it gets, while one unlucky outlier cannot fail it.
-func TestWaitForTraceStopDoesNotSleepThroughTheStop(t *testing.T) {
+// Pinned by WHEN the loop first sleeps, not by how long a stop takes. Timing
+// a stop measures the scheduler as much as the loop: a contended CI runner
+// stretched the best of five past any fixed bound. The order of events does
+// not depend on load. The tracee here is seized but never interrupted, so
+// every look misses: the loop must keep looking for the whole spin window
+// before its first sleep. The old loop slept on the first miss, microseconds
+// in.
+func TestWaitForTraceStopSpinsBeforeItSleeps(t *testing.T) {
 	cmd := exec.Command("sleep", "60")
 	if err := cmd.Start(); err != nil {
 		t.Skipf("cannot start a child to trace: %v", err)
@@ -255,7 +250,6 @@ func TestWaitForTraceStopDoesNotSleepThroughTheStop(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
-	time.Sleep(100 * time.Millisecond)
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -266,35 +260,25 @@ func TestWaitForTraceStopDoesNotSleepThroughTheStop(t *testing.T) {
 	stopped := false
 	defer func() { _ = releaseTracee(pid, &stopped, tlsReleaseTimeout) }()
 
-	const attempts = 5
-	best := time.Duration(1 << 62)
-	for range attempts {
-		if err := unix.PtraceInterrupt(pid); err != nil {
-			t.Fatalf("interrupt: %v", err)
-		}
-		start := time.Now()
-		if err := waitForTraceStop(pid, tlsStopTimeout); err != nil {
-			t.Fatalf("wait for stop: %v", err)
-		}
-		if d := time.Since(start); d < best {
-			best = d
-		}
-		stopped = true
-		// Resume, so the next interrupt has a running thread to stop rather
-		// than finding one already in a ptrace-stop and returning instantly.
-		if err := unix.PtraceCont(pid, 0); err != nil {
-			t.Fatalf("cont: %v", err)
-		}
-		stopped = false
-		time.Sleep(2 * time.Millisecond)
+	var sleeps []time.Duration
+	start := time.Now()
+	orig := traceStopSleep
+	traceStopSleep = func(d time.Duration) {
+		sleeps = append(sleeps, time.Since(start))
+		orig(d)
 	}
+	t.Cleanup(func() { traceStopSleep = orig })
 
-	t.Logf("best of %d: %s (spin window %s, fallback poll %s)",
-		attempts, best.Round(time.Microsecond), tlsSpinWindow, tlsPollMax)
-	if best >= 900*time.Microsecond {
-		t.Errorf("the fastest of %d stops took %s; one sleep was the old implementation's floor, "+
-			"so a best case this slow means the sleep is back on the first-miss path",
-			attempts, best.Round(time.Microsecond))
+	if err := waitForTraceStop(pid, 5*time.Millisecond); err == nil {
+		t.Fatal("waitForTraceStop reported a stop that was never requested")
+	}
+	if len(sleeps) == 0 {
+		t.Fatal("the loop never slept: past the spin window it must fall back to the poll, " +
+			"or a thread that never stops burns a core for the whole timeout")
+	}
+	if sleeps[0] < tlsSpinWindow {
+		t.Errorf("first sleep came %s in, inside the %s spin window: a stop that lands "+
+			"just after the first look would wait out a whole poll", sleeps[0], tlsSpinWindow)
 	}
 }
 

@@ -65,6 +65,11 @@ const (
 	tlsPollMax    = time.Millisecond
 )
 
+// traceStopSleep is the fallback poll's sleep. A variable so a test can see
+// WHEN the loop first sleeps, which is the property the spin exists for and
+// which wall-clock timing of a stop cannot pin on a loaded machine.
+var traceStopSleep = time.Sleep
+
 // releaseTracee undoes a PTRACE_SEIZE, and does not return until it has --
 // or until the thread is gone, or the deadline passes.
 //
@@ -149,7 +154,7 @@ func waitForTraceStop(tid int, timeout time.Duration) error {
 			runtime.Gosched()
 			continue
 		}
-		time.Sleep(tlsPollMax)
+		traceStopSleep(tlsPollMax)
 	}
 }
 

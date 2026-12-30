@@ -227,20 +227,11 @@ func TestPtracingOurOwnChildsLeaderCorruptsCmdWait(t *testing.T) {
 // stated, and the dangerous half -- that the LEADER does corrupt Cmd.Wait --
 // is demonstrated above rather than argued.
 
-// The stop must be seen without sleeping through it.
-//
-// PTRACE_INTERRUPT on a runnable thread lands in tens of microseconds, but the
-// loop used to sleep a flat millisecond on its first miss, and that
-// millisecond is time the TARGET spends frozen, paid per enrolled process.
-//
-// Pinned by WHEN the loop first sleeps, not by how long a stop takes. Timing
-// a stop measures the scheduler as much as the loop: a contended CI runner
-// stretched the best of five past any fixed bound. The order of events does
-// not depend on load. The tracee here is seized but never interrupted, so
-// every look misses: the loop must keep looking for the whole spin window
-// before its first sleep. The old loop slept on the first miss, microseconds
-// in.
-func TestWaitForTraceStopSpinsBeforeItSleeps(t *testing.T) {
+// waitForTraceStop against a real tracee: it sees a requested stop, and it
+// gives up on a thread that was never asked to stop. Neither assertion is
+// about how long either takes; the spin-then-poll policy is pinned on a
+// logical clock in tlsbase_poll_test.go, where the scheduler cannot reach it.
+func TestWaitForTraceStopOnARealTracee(t *testing.T) {
 	cmd := exec.Command("sleep", "60")
 	if err := cmd.Start(); err != nil {
 		t.Skipf("cannot start a child to trace: %v", err)
@@ -260,26 +251,17 @@ func TestWaitForTraceStopSpinsBeforeItSleeps(t *testing.T) {
 	stopped := false
 	defer func() { _ = releaseTracee(pid, &stopped, tlsReleaseTimeout) }()
 
-	var sleeps []time.Duration
-	start := time.Now()
-	orig := traceStopSleep
-	traceStopSleep = func(d time.Duration) {
-		sleeps = append(sleeps, time.Since(start))
-		orig(d)
-	}
-	t.Cleanup(func() { traceStopSleep = orig })
-
 	if err := waitForTraceStop(pid, 5*time.Millisecond); err == nil {
-		t.Fatal("waitForTraceStop reported a stop that was never requested")
+		t.Fatal("reported a stop that was never requested")
 	}
-	if len(sleeps) == 0 {
-		t.Fatal("the loop never slept: past the spin window it must fall back to the poll, " +
-			"or a thread that never stops burns a core for the whole timeout")
+
+	if err := unix.PtraceInterrupt(pid); err != nil {
+		t.Fatalf("interrupt: %v", err)
 	}
-	if sleeps[0] < tlsSpinWindow {
-		t.Errorf("first sleep came %s in, inside the %s spin window: a stop that lands "+
-			"just after the first look would wait out a whole poll", sleeps[0], tlsSpinWindow)
+	if err := waitForTraceStop(pid, tlsStopTimeout); err != nil {
+		t.Fatalf("wait for a requested stop: %v", err)
 	}
+	stopped = true
 }
 
 // The spin must be BOUNDED: a thread that never stops has to fall back to the

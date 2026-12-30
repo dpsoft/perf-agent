@@ -126,30 +126,64 @@ func threadExists(tid int) bool {
 // __WALL: the tracee is a thread, not a child process, and waitpid without
 // it does not report clone-children that do not deliver SIGCHLD.
 func waitForTraceStop(tid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	spinUntil := time.Now().Add(tlsSpinWindow)
-	for {
-		var ws unix.WaitStatus
-		wpid, err := unix.Wait4(tid, &ws, unix.WALL|unix.WNOHANG, nil)
-		if err != nil {
-			return fmt.Errorf("pyunwind: wait for tid %d to stop: %w", tid, err)
-		}
-		if wpid == tid {
-			if !ws.Stopped() {
-				return fmt.Errorf("pyunwind: tid %d did not stop (wait status %#x)", tid, uint32(ws))
+	return pollTraceStop(tid, timeout, traceStopOps{
+		now: time.Now,
+		look: func() (bool, error) {
+			var ws unix.WaitStatus
+			wpid, err := unix.Wait4(tid, &ws, unix.WALL|unix.WNOHANG, nil)
+			if err != nil {
+				return false, fmt.Errorf("pyunwind: wait for tid %d to stop: %w", tid, err)
 			}
+			if wpid != tid {
+				return false, nil
+			}
+			if !ws.Stopped() {
+				return false, fmt.Errorf("pyunwind: tid %d did not stop (wait status %#x)", tid, uint32(ws))
+			}
+			return true, nil
+		},
+		yield: runtime.Gosched,
+		sleep: time.Sleep,
+	})
+}
+
+// traceStopOps is everything the stop-polling loop does to the world: read
+// the clock, look for the stop, yield, sleep. Kept apart from the loop so the
+// policy -- spin, then poll, then give up -- can be tested on a logical clock;
+// timing it on a real one measures the scheduler as much as the loop.
+type traceStopOps struct {
+	now   func() time.Time
+	look  func() (stopped bool, err error)
+	yield func()
+	sleep func(time.Duration)
+}
+
+// pollTraceStop looks for the stop until it is seen, a look fails, or the
+// timeout passes. Inside tlsSpinWindow a miss yields and looks again; after
+// it, a miss sleeps tlsPollMax.
+func pollTraceStop(tid int, timeout time.Duration, ops traceStopOps) error {
+	start := ops.now()
+	deadline := start.Add(timeout)
+	spinUntil := start.Add(tlsSpinWindow)
+	for {
+		stopped, err := ops.look()
+		if err != nil {
+			return err
+		}
+		if stopped {
 			return nil
 		}
-		if time.Now().After(deadline) {
+		now := ops.now()
+		if now.After(deadline) {
 			return fmt.Errorf("pyunwind: tid %d did not reach a ptrace stop within %s (uninterruptible sleep?)", tid, timeout)
 		}
-		if time.Now().Before(spinUntil) {
+		if now.Before(spinUntil) {
 			// Yield rather than sleep: the stop is usually already queued and
-			// one more Wait4 will see it.
-			runtime.Gosched()
+			// one more look will see it.
+			ops.yield()
 			continue
 		}
-		time.Sleep(tlsPollMax)
+		ops.sleep(tlsPollMax)
 	}
 }
 
